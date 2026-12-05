@@ -29,6 +29,8 @@ moves:
 - `ng search QUERY --sort date` sorts results by date (newest first) or title
 - `ng search QUERY --no-snippet` suppresses snippet lines in human output
 - `ng search QUERY --invert-match` returns notes that do NOT match the query
+- `ng search QUERY --limit N` caps printed hits (default 20, max 10,000);
+  `--count` still counts every match
 - `ng folder list` prints account-prefixed nested folder paths
 - `ng folder mv SOURCE TARGET` previews a folder rename or nested move
 - `ng folder mv SOURCE TARGET --apply` writes the guarded same-account move to
@@ -44,6 +46,10 @@ The body decoder gzip-decodes Apple Notes `ZICNOTEDATA.ZDATA` blobs and walks
 their protobuf wire fields for UTF-8 note text. Search supports both literal
 substring and regex modes with `rg`-style output flags (`--count`, `--id-only`,
 `--quiet`). Tantivy, semantic search, attachments, and OCR/table text are deferred.
+
+The repo also ships an agent skill, `skills/apple-notes-organizer/`, that plans
+Notes reorganizations around `ng` dry-runs and guarded moves, with a helper
+script that summarizes an `ng index` JSONL cache.
 
 ## Install Locally
 
@@ -155,5 +161,6 @@ cargo run -- index --json
 cargo run -- search refund --json
 ```
 
-`make coverage` writes `lcov.info`, and `make crap` runs the local CRAP analyzer
-against that coverage artifact.
+`make coverage` writes `lcov.info`, and `make crap` runs an external CRAP
+analyzer script (not in this repo; point `CRAP_ANALYZER` at it) against that
+coverage artifact.
