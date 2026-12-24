@@ -1,0 +1,63 @@
+namespace ng
+
+test "matching ignores case outside ASCII too" {
+    assert contains_folded("Crème BRÛLÉE", fold_case("brûlée"))
+    assert contains_folded("ΟΔΟΣ", fold_case("οδος"))
+    assert contains_folded("odd οδοσ", fold_case("ΟΔΟΣ"))
+    assert contains_folded("İstanbul", fold_case("İSTANBUL"))
+    assert contains_folded("Straße", fold_case("STRAßE"))
+    assert !contains_folded("cafe", fold_case("café"))
+    assert contains_folded("300 \u{212A}", fold_case("k")) && contains_folded("İzmir", fold_case("i"))
+}
+
+test "contains_folded is a plain search in folded text" (seed: u64, mut random: std.Tape) {
+    for _ in 0..50 {
+        let text = random_text(mut random, 12)
+        let query = fold_case(random_text(mut random, 2))
+        assert contains_folded(text, query) == fold_case(text).contains(query)
+    }
+}
+
+test "only the Kelvin sign and the dotted capital I fold to an ASCII letter from outside ASCII" {
+    let found: Vec<u32> = []
+    // No script beyond this range has upper and lower case.
+    for n in 0x80u32..0x2_0000 {
+        // Surrogates are not characters.
+        if n >= 0xD800 && n < 0xE000 { continue }
+        if std.text.lower_char(std.text.Char(n)) < 0x80 { found.push(n) }
+    }
+    assert found == [0x130, 0x212A]
+}
+
+test "trim_space removes every kind of space, but only at the ends" {
+    assert trim_space("\u{A0}\u{3000} a b\t\n") == "a b"
+    assert trim_space(" \u{2003} ") == ""
+}
+
+test "sanitize leaves nothing a terminal would act on" {
+    assert sanitize("Red\u{1B}[31m\r\nAlert") == "Red\u{FFFD}[31m Alert"
+    assert sanitize("bell\u{7}, delete\u{7F}, C1\u{9B}2J") == "bell\u{FFFD}, delete\u{FFFD}, C1\u{FFFD}2J"
+}
+
+test "sanitized text is one line with no control characters" (seed: u64, mut random: std.Tape) {
+    let shown = sanitize(random_text(mut random, 40))
+    for c in shown.chars() {
+        assert !is_control(c)
+        assert c == ' ' || !std.text.is_whitespace(c)
+    }
+    assert sanitize(shown) == shown
+}
+
+test "truncate counts characters, not bytes" (seed: u64, mut random: std.Tape) {
+    let text = random_text(mut random, 30)
+    let max = random.uint_span(0, 30)
+    let short = truncate(text, max)
+    let total = [c for c in text.chars()].len()
+    if total <= max {
+        assert short == text
+    } else {
+        assert short.ends_with("...")
+        assert text.starts_with(short[0..short.len() - 3])
+        assert [c for c in short.chars()].len() == max + 3
+    }
+}

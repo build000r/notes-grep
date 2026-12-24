@@ -1,0 +1,169 @@
+namespace ng
+
+test "a folder move plan says what goes along" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let plan = plan_folder_move("iCloud/Finance", "Personal/Money")?
+        assert plan.folder_id == 10 && plan.target.parent_id == .Some(12)
+        assert plan.report == FolderReport {
+            status: "dry-run",
+            applied: false,
+            changed: true,
+            source: "iCloud/Finance",
+            target: "iCloud/Personal/Money",
+            descendant_folders: 1,
+            notes: 1,
+        }
+        assert !plan_folder_move("Personal", "Personal")?.report.changed
+    }
+}
+
+test "folder moves that would do damage are refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let refused = [
+            ("iCloud/Finance", "iCloud/Finance/Receipts/Finance", "cannot move 'iCloud/Finance' into itself or one of its descendants"),
+            ("Personal", "FINANCE", "target sibling already exists: 'iCloud/FINANCE'"),
+            ("Personal", "Work Mail/Personal", "cross-account folder moves are not supported: 'iCloud/Personal' -> 'Work Mail/Personal'"),
+            ("Old", "New", "folder path not found: 'Old'. See ng folder list."),
+        ]
+        for (source, target, message) in refused {
+            assert (try plan_folder_move(source, target)) == .Err(.Command(message.clone()))
+        }
+    }
+}
+
+test "note moves stay in one account" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let plan = plan_note_move("100", "Personal")?
+        assert plan.source_folder_id == 11 && plan.target_folder.id == 12 && plan.report.changed
+        assert !plan_note_move("101", "Personal")?.report.changed
+        let across = "cross-account note moves are not supported: 'iCloud/Finance/Receipts' -> 'Work Mail/Finance'"
+        assert (try plan_note_move("100", "Work Mail/Finance")) == .Err(.Command(across))
+    }
+}
+
+test "a folder move is planned exactly when it makes no cycle and no duplicate" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("$STORE_SQL DELETE FROM ZICCLOUDSYNCINGOBJECT WHERE ZTITLE2 IS NOT NULL;")?
+        // Parents come before their children here, so the folders start as proper trees.
+        let rows: Vec<FolderRow> = []
+        for n in 1..6 {
+            let id = n.to_i64()
+            let parent = random.int_span(0, id - 1)
+            rows.push(folder_row(id + 1_000, "f$id", if parent == 0 { .None } else { .Some(parent + 1_000) }, 1))
+        }
+        for row in rows {
+            let parent = nullable(row.parent_id)
+            let _ = sql.exec(
+                "INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK, ZTITLE2, ZPARENT, ZACCOUNT8) VALUES (?1, ?2, ?3, 1)",
+                [sql.int(row.id), sql.text(row.name), parent],
+            )?
+        }
+        let folders = read_folders()?
+        for source in folders {
+            for parent in folders {
+                for name in ["f1", "f2", "new"] {
+                    let clash = [r.id for r in rows if r.id != source.id && r.parent_id == .Some(parent.id) && r.name == name]
+                    let allowed = clash.is_empty() && !reaches(rows, .Some(parent.id), source.id)
+                    match try plan_folder_move(source.account_path, "${parent.account_path}/$name") {
+                        .Ok(plan) => {
+                            assert allowed
+                            assert plan.folder_id == source.id && plan.target.parent_id == .Some(parent.id)
+                        }
+                        .Err(_) => {
+                            assert !allowed
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Plans moving `iCloud/Finance` to `Personal/Money`, lets `script` change the store as Notes might, and applies
+/// the plan. Returns the folder's name, parent and version, and any error.
+priv fn move_folder_after(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SystemSqlite } fails { Error, std.sys.IoError, bsqlite.Error } {
+    let dir = std.r#test.TempDir.with_prefix("ng-moves")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.sqlite")?
+    make_core_data_store(path, store_sql())?
+    let plan = provide { Db.Reader(path) } { plan_folder_move("iCloud/Finance", "Personal/Money")? }
+    run_system_script(path, SQLITE_OPEN_READWRITE, script)?
+    let error = provide { Writer.System(path) } { error_text(try apply_folder_move(plan)) }
+    let row = "SELECT ZTITLE2 || ' in ' || COALESCE(ZPARENT, 'top') || ' v' || Z_OPT FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK = 10"
+    "${read_text(path, row)?}$error"
+}
+
+/// The same for moving note 100 from `Finance/Receipts` to `Personal`.
+priv fn move_note_after(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SystemSqlite } fails { Error, std.sys.IoError, bsqlite.Error } {
+    let dir = std.r#test.TempDir.with_prefix("ng-moves")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.sqlite")?
+    make_core_data_store(path, store_sql())?
+    let plan = provide { Db.Reader(path) } { plan_note_move("100", "Personal")? }
+    run_system_script(path, SQLITE_OPEN_READWRITE, script)?
+    let error = provide { Writer.System(path) } { error_text(try apply_note_move(plan)) }
+    let row = "SELECT 'in ' || ZFOLDER || ' v' || Z_OPT FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK = 100"
+    "${read_text(path, row)?}$error"
+}
+
+priv fn error_text(result: std.Result<(), Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => ", ${e.message()}",
+    }
+}
+
+const FOLDER_REFUSED: str = "Finance in top v1, folder move could not be applied because the source or target changed; expected 1 row, updated 0"
+const NOTE_REFUSED: str = "note move could not be applied because the source or target changed; expected 1 row, updated 0"
+
+test "a folder move lands if nothing changed in the meantime" {
+    provide { std.sys.Host, SystemSqlite } {
+        assert move_folder_after("")? == "Money in 12 v2"
+        assert move_folder_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZSNIPPET = 'edited' WHERE Z_PK = 100")? == "Money in 12 v2"
+    }
+}
+
+test "a folder move is dropped when Notes changed something it relies on" {
+    provide { std.sys.Host, SystemSqlite } {
+        let changes = [
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 10", // the folder was deleted
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 12", // the new parent was deleted
+            "SET ZACCOUNT8 = 2 WHERE Z_PK = 10", // the folder changed accounts
+            "SET ZACCOUNT8 = 2 WHERE Z_PK = 12", // the new parent changed accounts
+            "SET ZPARENT = 10 WHERE Z_PK = 12", // the new parent moved into the folder
+            "SET ZPARENT = 11 WHERE Z_PK = 12", // or into a folder below it
+            "SET ZTITLE2 = 'MONEY', ZPARENT = 12 WHERE Z_PK = 11", // another folder took the name
+        ]
+        for change in changes {
+            assert move_folder_after("UPDATE ZICCLOUDSYNCINGOBJECT $change")? == FOLDER_REFUSED
+        }
+    }
+}
+
+test "a note move lands if nothing changed in the meantime" {
+    provide { std.sys.Host, SystemSqlite } {
+        assert move_note_after("")? == "in 12 v2"
+        assert move_note_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1 = 'edited' WHERE Z_PK = 100")? == "in 12 v2"
+    }
+}
+
+test "a note move is dropped when Notes changed something it relies on" {
+    provide { std.sys.Host, SystemSqlite } {
+        let changes = [
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 100", // the note was deleted
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 11", // its folder was deleted
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 12", // the target was deleted
+            "SET ZTITLE2 = 'Renamed' WHERE Z_PK = 12", // the target was renamed
+            "SET ZPARENT = 10 WHERE Z_PK = 12", // the target was moved
+            "SET ZACCOUNT8 = 2 WHERE Z_PK = 12", // the target changed accounts
+        ]
+        for change in changes {
+            assert move_note_after("UPDATE ZICCLOUDSYNCINGOBJECT $change")? == "in 11 v1, $NOTE_REFUSED"
+        }
+        assert move_note_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZFOLDER = 10 WHERE Z_PK = 100")? == "in 10 v1, $NOTE_REFUSED"
+    }
+}

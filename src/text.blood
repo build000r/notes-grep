@@ -1,0 +1,99 @@
+/// Text rules shared by decoding, matching and terminal output.
+///
+/// `std.text` trims ASCII whitespace and lowercases one character at a time. Notes hold every script, so
+/// these helpers use Unicode whitespace and cover the two lowercase cases that change what a search finds.
+namespace ng
+
+const DOTTED_CAPITAL_I: u32 = 0x130
+const KELVIN_SIGN: str = "\u{212A}"
+const FINAL_SIGMA: u32 = 0x3C2
+const SIGMA: u32 = 0x3C3
+const REPLACEMENT: str = "\u{FFFD}"
+
+/// `text` folded for case-insensitive matching. `İ` becomes `i` and a combining dot, as in full Unicode
+/// lowercasing. Both lowercase sigmas become one letter, so `ΟΔΟΣ` finds `οδος`.
+pub fn fold_case(text: str) -> str {
+    if text.is_ascii() { return text.ascii_lower_str() }
+    let out = ""
+    for c in text.chars() {
+        if c == DOTTED_CAPITAL_I {
+            out.push("i\u{307}")
+        } else {
+            let lower: u32 = std.text.lower_char(c)
+            out.push_scalar(if lower == FINAL_SIGMA { SIGMA } else { lower })
+        }
+    }
+    out
+}
+
+/// Whether `text` contains `folded`, a query that already went through `fold_case`.
+pub fn contains_folded(text: str, folded: str) -> bool {
+    if folded.is_ascii() {
+        if (try text.find_fold_from(folded, 0)).is_ok() { return true }
+        // Outside ASCII, only these two have an ASCII letter in their lowercase form. Without them there is no need to
+        // fold the text, which most searches would otherwise spend their time on.
+        if text.is_ascii() || !text.contains(KELVIN_SIGN) && !text.contains("İ") { return false }
+    }
+    fold_case(text).contains(folded)
+}
+
+/// `text` without leading or trailing Unicode whitespace.
+pub fn trim_space(text: str) -> view str {
+    let from: u64 = 0
+    while from < text.len() {
+        let next = text.decode_char(from)
+        if !std.text.is_whitespace(next.c) { break }
+        from += next.len
+    }
+    text[from..end_of_text(text, from)]
+}
+
+/// Where `text` ends once trailing Unicode whitespace is dropped, but never before `from`.
+priv fn end_of_text(text: str, from: u64) -> u64 {
+    let to = text.len()
+    while to > from {
+        let last = text.floor_char_boundary(to - 1)
+        if !std.text.is_whitespace(text.decode_char(last).c) { break }
+        to = last
+    }
+    to
+}
+
+/// `text` with the three line breaks JSONL readers trip over (NEL, U+2028 and U+2029) turned into `\n`.
+pub fn normalize_line_breaks(text: str) -> str {
+    if text.is_ascii() { return text.clone() }
+    text.replace("\u{85}", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n")
+}
+
+pub fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) }
+
+/// `text` made safe to print on one terminal line.
+///
+/// Titles, bodies and folder names come from whoever wrote or shared the note, so they can carry escape
+/// sequences that recolour, overwrite or hide output. Control characters become U+FFFD, which shows that
+/// something was removed, and each run of whitespace becomes one space.
+pub fn sanitize(text: str) -> str {
+    let out = ""
+    let space = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            space = true
+            continue
+        }
+        if space { out.push(" ") }
+        space = false
+        if is_control(c) { out.push(REPLACEMENT) } else { out.push_char(c) }
+    }
+    out
+}
+
+/// The first `max` characters of `text`, followed by `...` when there were more.
+pub fn truncate(text: str, max: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..max {
+        if end == text.len() { return text.clone() }
+        end += text.decode_char(end).len
+    }
+    if end == text.len() { return text.clone() }
+    "${text[0..end]}..."
+}

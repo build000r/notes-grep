@@ -1,0 +1,24 @@
+/// `ng` searches Apple Notes from the terminal, and moves notes and folders with `--apply`.
+namespace ng
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    provide { SystemSqlite } { run_line(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit code. Results go to standard output, and problems to standard error.
+pub fn run_line(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, SystemSqlite } {
+    let args = parse_args(words) catch { usage => return cli.report(usage) }
+    try {
+        run(args)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ng: $path: ${kind.message()}")
+            1
+        }
+        e => {
+            if !(e is .NoMatch) { std.sys.Stdio.eprintln("ng: ${e.message()}") }
+            e.exit_code()
+        }
+    }
+}

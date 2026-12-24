@@ -1,0 +1,103 @@
+/// The only code in `ng` that can change a Notes store.
+///
+/// Reads go through `bsqlite`. It refuses to write a database that has auto-vacuum on, and Core Data turns
+/// that on for every store it creates, so writes use the SQLite library that ships with macOS instead.
+/// The planning reader is closed before a `Writer` opens the file: two engines never hold it at once.
+namespace ng
+
+/// Permission to change the store. A function without `needs { Writer }` cannot write, which is how the
+/// dry-run and search paths stay read-only.
+pub service Writer {
+    /// Runs one `UPDATE` in its own transaction and returns how many rows it changed. The transaction is
+    /// kept only when that is exactly one.
+    fn update(statement: str, params: [sql.Val]) -> i64 fails { Error }
+}
+
+const SQLITE_OK: i32 = 0
+const SQLITE_DONE: i32 = 101
+const SQLITE_OPEN_READWRITE: i32 = 2
+/// Tells SQLite to copy bound text before `bind_text` returns.
+const SQLITE_TRANSIENT: i64 = -1
+/// How long to wait for Notes to finish its own write.
+const BUSY_TIMEOUT_MS: i32 = 5_000
+
+/// The slice of the C API one guarded `UPDATE` needs. Handles are opaque and only ever handed back to SQLite.
+extern service SystemSqlite {
+    fn open(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: u64) -> i32 = "sqlite3_close_v2";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn exec(db: u64, text: std.ffi.CStr, callback: u64, context: u64, message: u64) -> i32 = "sqlite3_exec";
+    fn prepare(db: u64, text: std.ffi.CStr, len: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn bind_null(stmt: u64, at: i32) -> i32 = "sqlite3_bind_null";
+    fn bind_int(stmt: u64, at: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_real(stmt: u64, at: i32, value: f64) -> i32 = "sqlite3_bind_double";
+    fn bind_text(stmt: u64, at: i32, text: std.ffi.CStr, len: i32, free: i64) -> i32 = "sqlite3_bind_text";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn changes(db: u64) -> i32 = "sqlite3_changes";
+    fn message(db: u64) -> std.ffi.CStr = "sqlite3_errmsg";
+}
+
+/// Writes to the store at `path` with the system SQLite library.
+pub layer Writer.System(path: str): Writer needs { SystemSqlite } {
+    fn update(statement: str, params: [sql.Val]) -> i64 fails { Error } { system_update(path, statement, params)? }
+}
+
+priv fn system_update(path: str, statement: str, params: [sql.Val]) -> i64 needs { SystemSqlite } fails { Error } {
+    provide { std.mem.Arena } {
+        let db: u64 = 0
+        let opened = SystemSqlite.open(c_text(path)?, mut db, SQLITE_OPEN_READWRITE, 0)
+        // SQLite hands back a handle even when opening fails, to carry the message.
+        defer close_system(db)
+        check_system(db, opened)?
+        check_system(db, SystemSqlite.busy_timeout(db, BUSY_TIMEOUT_MS))?
+        run_script(db, "BEGIN IMMEDIATE")?
+        let changed = run_update(db, statement, params) catch {
+            e => {
+                let _ = SystemSqlite.exec(db, std.ffi.cstr_static("ROLLBACK"), 0, 0, 0)
+                fail e
+            }
+        }
+        run_script(db, if changed == 1 { "COMMIT" } else { "ROLLBACK" })?
+        changed
+    }
+}
+
+priv fn run_update(db: u64, statement: str, params: [sql.Val]) -> i64 needs { SystemSqlite, std.mem.Arena } fails { Error } {
+    let stmt: u64 = 0
+    check_system(db, SystemSqlite.prepare(db, c_text(statement)?, -1, mut stmt, 0))?
+    defer finalize_system(stmt)
+    for i in 0..params.len() {
+        let at = i.to_i32() + 1
+        check_system(db, match params[i] {
+            .Int(v) => SystemSqlite.bind_int(stmt, at, v),
+            .Real(v) => SystemSqlite.bind_real(stmt, at, v),
+            .Text(v) => SystemSqlite.bind_text(stmt, at, c_text(v)?, -1, SQLITE_TRANSIENT),
+            .Null => SystemSqlite.bind_null(stmt, at),
+            .Bool(_) | .Bytes(_) | .Ext { .. } => fail .Command("unsupported SQL parameter type"),
+        })?
+    }
+    if SystemSqlite.step(stmt) != SQLITE_DONE { fail system_error(db) }
+    SystemSqlite.changes(db).to_i64()
+}
+
+priv fn run_script(db: u64, text: str) needs { SystemSqlite, std.mem.Arena } fails { Error } {
+    check_system(db, SystemSqlite.exec(db, c_text(text)?, 0, 0, 0))?
+}
+
+priv fn close_system(db: u64) needs { SystemSqlite } { let _ = SystemSqlite.close(db) }
+
+priv fn finalize_system(stmt: u64) needs { SystemSqlite } { let _ = SystemSqlite.finalize(stmt) }
+
+priv fn check_system(db: u64, code: i32) needs { SystemSqlite } fails { Error } {
+    if code != SQLITE_OK { fail system_error(db) }
+}
+
+/// SQLite's own words for the last failure on `db`, such as `database is locked`.
+priv fn system_error(db: u64) -> Error needs { SystemSqlite } {
+    .Command(SystemSqlite.message(db).to_str() ?? "SQLite failed without a readable message")
+}
+
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail .Command("text for SQLite contains a NUL byte") }
+}

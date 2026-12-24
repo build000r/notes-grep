@@ -1,0 +1,107 @@
+/// An invented Notes store, note bodies in the format Notes uses, and awkward random text. The other test files
+/// share these.
+namespace ng
+
+/// The columns `ng` reads or writes, two accounts, five folders (one deleted) and four notes (one deleted).
+priv const STORE_SQL: str = "
+CREATE TABLE Z_METADATA (Z_VERSION INTEGER PRIMARY KEY, Z_UUID VARCHAR(255));
+CREATE TABLE ZICNOTEDATA (Z_PK INTEGER PRIMARY KEY, ZDATA BLOB);
+CREATE TABLE ZICCLOUDSYNCINGOBJECT (Z_PK INTEGER PRIMARY KEY, Z_OPT INTEGER, ZMARKEDFORDELETION INTEGER,
+    ZFOLDER INTEGER, ZNOTEDATA INTEGER, ZACCOUNT8 INTEGER, ZPARENT INTEGER, ZMODIFICATIONDATE1 TIMESTAMP,
+    ZFOLDERMODIFICATIONDATE TIMESTAMP, ZPARENTMODIFICATIONDATE TIMESTAMP, ZTITLE1 VARCHAR, ZSNIPPET VARCHAR,
+    ZTITLE2 VARCHAR, ZNAME VARCHAR, ZUSERRECORDNAME VARCHAR);
+INSERT INTO Z_METADATA VALUES (1, 'TEST-UUID');
+INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK, ZNAME) VALUES (1, 'iCloud'), (2, 'Work Mail');
+INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK, Z_OPT, ZTITLE2, ZPARENT, ZACCOUNT8, ZMARKEDFORDELETION) VALUES
+    (10, 1, 'Finance', NULL, 1, 0), (11, 1, 'Receipts', 10, 1, 0), (12, 1, 'Personal', NULL, 1, NULL),
+    (13, 1, 'Old', NULL, 1, 1), (20, 1, 'Finance', NULL, 2, 0);
+INSERT INTO ZICCLOUDSYNCINGOBJECT
+    (Z_PK, Z_OPT, ZTITLE1, ZSNIPPET, ZFOLDER, ZNOTEDATA, ZMODIFICATIONDATE1, ZMARKEDFORDELETION) VALUES
+    (100, 1, 'Stripe refund', 'Receipt follow-up', 11, 500, 800000000, 0),
+    (101, 1, 'Garden list', 'Tomatoes and irrigation', 12, 501, 700000000, 0),
+    (102, 1, 'Locked', NULL, 20, 502, 750000000, NULL),
+    (103, 1, 'Deleted refund', 'gone', 10, NULL, 810000000, 1);"
+
+/// `STORE_SQL` with bodies: two readable, and one that is ciphertext, as in a locked note.
+priv fn store_sql() -> str {
+    let refund = std.enc.hex_str_in(note_blob("Stripe refund\nonly the body says walrus"), .Lower)
+    let garden = std.enc.hex_str_in(note_blob("Garden list\nbasil"), .Lower)
+    "$STORE_SQL\nINSERT INTO ZICNOTEDATA VALUES (500, x'$refund'), (501, x'$garden'), (502, x'00ff17c0ffee');"
+}
+
+/// Runs a script in the store file at `path` with Blood's own SQLite engine, creating the file if needed.
+priv fn write_store(path: str, script: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    for statement in script.split(";\n") {
+        let _ = db.exec(statement)?
+    }
+}
+
+/// The first value that `query` finds in the store at `path`.
+priv fn read_text(path: str, query: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    match db.query(query)?.cell(0, 0) {
+        .Some(.Text(text)) => std.text.from_utf8_lossy(text),
+        _ => "nothing",
+    }
+}
+
+/// Creates a store the way Core Data does: write-ahead log, incremental auto-vacuum.
+priv fn make_core_data_store(path: str, script: str) needs { SystemSqlite } fails { Error } {
+    run_system_script(path, 6, "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; $script")?
+}
+
+/// Runs a script in the store at `path` with the SQLite library macOS ships, as Notes itself would.
+priv fn run_system_script(path: str, flags: i32, script: str) needs { SystemSqlite } fails { Error } {
+    provide { std.mem.Arena } {
+        let db: u64 = 0
+        let opened = SystemSqlite.open(c_text(path)?, mut db, flags, 0)
+        defer close_system(db)
+        check_system(db, opened)?
+        run_script(db, script)?
+    }
+}
+
+/// A gzipped note body with one style run, laid out as Notes does.
+priv fn note_blob(text: str) -> Vec<u8> {
+    let note = wire_field(2, text)
+    note.push_bytes(wire_field(5, [8, 1, 18, 2, 8, 3]))
+    let document: Vec<u8> = [16, 0]
+    document.push_bytes(wire_field(3, note))
+    std.compress.gzip.compress(wire_field(2, document))
+}
+
+/// One length-delimited protobuf field.
+priv fn wire_field(number: u64, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_varint(mut out, number << 3 | 2)
+    push_varint(mut out, payload.len())
+    out.push_bytes(payload)
+    out
+}
+
+priv fn push_varint(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 0x80 {
+        out.push((rest & 0x7F | 0x80).to_u8())
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Up to `max` characters picked from the ones that cause trouble: line breaks, control characters, JSON and SQL
+/// punctuation, and letters whose lowercase form is longer or depends on its neighbours.
+priv fn random_text(mut random: std.Tape, max: u64) -> str {
+    let choices = [
+        "a", "B", "z", "7", " ", " ", "\n", "\t", "\r", "\u{1B}", "\0", "\u{85}", "\u{2028}", "\u{A0}", "é", "É", "ß",
+        "Σ", "ς", "İ", "i", "\u{212A}", "k", "東", "😀", "\"", "'", "\\", "/", "%",
+    ]
+    let out = ""
+    let count = random.uint_span(0, max)
+    for _ in 0..count {
+        out.push(choices[random.pick(choices.len())])
+    }
+    out
+}

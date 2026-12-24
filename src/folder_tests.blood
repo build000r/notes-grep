@@ -1,0 +1,136 @@
+namespace ng
+
+priv fn folder_row(id: i64, name: str, parent_id: Option<i64>, account_id: i64) -> FolderRow {
+    FolderRow { id, name: name.clone(), parent_id, account_id: .Some(account_id), account: .Some("Account $account_id") }
+}
+
+/// Work/Clients/Acme and Archive in account 1, and another Work in account 2.
+priv fn sample_folders() -> Vec<Folder> {
+    build_folders([
+        folder_row(1, "Work", .None, 1),
+        folder_row(2, "Clients", .Some(1), 1),
+        folder_row(3, "Acme", .Some(2), 1),
+        folder_row(4, "Archive", .None, 1),
+        folder_row(5, "Work", .None, 2),
+    ])
+}
+
+/// Up to 10 folders whose parents are picked freely, so some are missing and some form cycles.
+priv fn random_rows(mut random: std.Tape) -> Vec<FolderRow> {
+    let count = random.uint_span(1, 10).to_i64()
+    let rows: Vec<FolderRow> = []
+    for id in 1..count + 1 {
+        let parent = random.int_span(0, count + 1)
+        rows.push(folder_row(id, "f$id", if parent == 0 { .None } else { .Some(parent) }, 1))
+    }
+    rows
+}
+
+/// Whether `id` is `start` or an ancestor of it, found by taking more steps than there are folders.
+priv fn reaches(rows: Vec<FolderRow>, start: Option<i64>, id: i64) -> bool {
+    let at = start
+    for _ in 0..rows.len() + 1 {
+        if at == .Some(id) { return true }
+        let next: Option<i64> = .None
+        for row in rows {
+            if at == .Some(row.id) { next = row.parent_id }
+        }
+        at = next
+    }
+    false
+}
+
+test "a path lists the folders from the outside in" {
+    let paths = [f.account_path.clone() for f in sample_folders()]
+    assert paths == ["Account 1/Archive", "Account 1/Work", "Account 1/Work/Clients", "Account 1/Work/Clients/Acme", "Account 2/Work"]
+}
+
+test "accounts without a name get a stand-in" {
+    assert account_label(.Some("iCloud"), .Some(7)) == "iCloud"
+    assert account_label(.Some(" \u{2003}"), .Some(7)) == "account:7"
+    assert account_label(.None, .None) == "unknown-account"
+}
+
+test "normalize_path drops empty segments and outer space" {
+    assert normalize_path(" /Work// Clients /")? == "Work/Clients"
+    assert (try normalize_path(" / /")) == .Err(.Command("folder path cannot be empty"))
+}
+
+test "a normalized path has no empty or padded names" (seed: u64, mut random: std.Tape) {
+    for _ in 0..20 {
+        let raw = random_text(mut random, 24)
+        let .Ok(path) = try normalize_path(raw) else {
+            assert trim_space(raw.replace("/", " ")).is_empty()
+            continue
+        }
+        assert normalize_path(path)? == path
+        for name in path.split("/") {
+            assert !name.is_empty()
+            assert trim_space(name) == name
+        }
+    }
+}
+
+test "a path shared by two accounts has to name its account" {
+    let folders = sample_folders()
+    let ambiguous = "folder path is ambiguous: 'Work'. Use an account-prefixed path such as 'Account 1/Work'."
+    assert (try resolve_folder(folders, "Work")) == .Err(.Command(ambiguous))
+    assert resolve_folder(folders, "Account 2/Work")?.id == 5
+    assert resolve_folder(folders, "Work/Clients")?.id == 2
+    assert (try resolve_folder(folders, "work/clients")) == .Err(.Command("folder path not found: 'work/clients'. See ng folder list."))
+}
+
+test "a target is a new name, a folder path or an account path" {
+    let folders = sample_folders()
+    let acme = resolve_folder(folders, "Work/Clients/Acme")?
+    let renamed = resolve_target(folders, acme, "Acme Inc")?
+    assert renamed.parent_id == .Some(2) && renamed.path == "Account 1/Work/Clients/Acme Inc"
+    let nested = resolve_target(folders, acme, "Archive/Acme")?
+    assert nested.parent_id == .Some(4) && nested.path == "Account 1/Archive/Acme"
+    let top = resolve_target(folders, acme, "Account 1/Acme")?
+    assert top.parent_id.is_none() && top.account_id == .Some(1)
+    assert (try resolve_target(folders, acme, "Nowhere/Acme")) == .Err(.Command("target parent folder path not found: 'Nowhere'. See ng folder list."))
+    assert (try resolve_target(folders, acme, "account:3")) == .Err(.Command("target folder name cannot be an account placeholder"))
+}
+
+test "is_within agrees with walking up one parent at a time, cycles included" (seed: u64, mut random: std.Tape) {
+    for _ in 0..10 {
+        let rows = random_rows(mut random)
+        let folders = build_folders(rows)
+        for a in rows {
+            for b in rows {
+                assert is_within(folders, .Some(a.id), b.id) == reaches(rows, .Some(a.id), b.id)
+            }
+        }
+    }
+}
+
+test "descendants are the folders whose parent is within the root" (seed: u64, mut random: std.Tape) {
+    for _ in 0..10 {
+        let rows = random_rows(mut random)
+        let folders = build_folders(rows)
+        for root in rows {
+            let found = descendants(folders, root.id)
+            found.sort()
+            let expected = [r.id for r in rows if r.id != root.id && reaches(rows, r.parent_id, root.id)]
+            assert found == expected
+        }
+    }
+}
+
+test "folder paths end even when parents form a cycle" (seed: u64, mut random: std.Tape) {
+    let rows = random_rows(mut random)
+    for folder in build_folders(rows) {
+        assert folder.path == folder.name || folder.path.ends_with("/${folder.name}")
+        assert folder.account_path == "Account 1/${folder.path}"
+        assert [part.clone() for part in folder.path.split("/")].len() <= rows.len() + 1
+    }
+}
+
+test "siblings clash whatever their case, but only in one place" {
+    let folders = sample_folders()
+    let archive = resolve_folder(folders, "Archive")?
+    assert sibling_exists(folders, archive.id, resolve_target(folders, archive, "WORK")?)
+    assert !sibling_exists(folders, archive.id, resolve_target(folders, archive, "archive")?)
+    assert !sibling_exists(folders, archive.id, resolve_target(folders, archive, "Account 1/Work/Archive")?)
+}

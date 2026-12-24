@@ -1,6 +1,9 @@
 /target
+.blood/
+benchmarks/rust-baseline/
 lcov.info
 .DS_Store
+.agents/skills/
 .claude/skills/
 .codex/skills/
 .ntm/

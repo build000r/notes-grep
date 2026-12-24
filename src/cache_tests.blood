@@ -1,0 +1,80 @@
+namespace ng
+
+priv fn cached_notes(dir: str, db: str) -> Vec<Note> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match move read_cache(dir, db)? {
+        .Some(cache) => cache.notes,
+        .None => fail Error.Command("no cache"),
+    }
+}
+
+test "the cache returns exactly the notes that were indexed" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let notes = random_notes(mut random)
+        notes[0].hit.folder_path = .None
+        notes[0].hit.snippet = .None
+        let report = write_cache("/cache/ng", "/notes/store.sqlite", notes)?
+        assert report.notes == notes.len()
+        assert report.body_notes == [n.hit.db_id for n in notes if n.body.is_some()].len()
+        assert cached_notes("/cache/ng", "/notes/store.sqlite")? == notes
+    }
+}
+
+test "a cache from another store is not used" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert read_cache("/cache", "/a.sqlite")?.is_none()
+        let _ = write_cache("/cache", "/a.sqlite", [make_note(1, "kept", "", .None)])?
+        assert read_cache("/cache", "/a.sqlite")?.is_some()
+        assert read_cache("/cache", "/b.sqlite")?.is_none()
+    }
+}
+
+test "a damaged cache is refused with the line and the way out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = write_cache("/cache", "/a.sqlite", [make_note(1, "kept", "", .None)])?
+        let line = std.sys.Fs.read_text("/cache/notes.jsonl")?
+        std.sys.Fs.write("/cache/notes.jsonl", std.bytes.of_str("$line\n${line[0..20]}\n"))?
+        let message = ""
+        let _ = read_cache("/cache", "/a.sqlite") catch {
+            Error.Command(text) => {
+                message = text.clone()
+                .None
+            }
+            e => fail e
+        }
+        assert message.starts_with("failed to read cache /cache/notes.jsonl line 3: ")
+        assert message.ends_with(". Rebuild with ng index.")
+    }
+}
+
+test "an index run that cannot finish leaves the old cache alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let old: Vec<Note> = [make_note(1, "old", "", .None)]
+        let _ = write_cache("/cache", "/a.sqlite", old)?
+        // The second file cannot be written, because a folder has its name.
+        std.sys.Fs.make_dir_all("/cache/manifest.json.tmp")?
+        assert (try write_cache("/cache", "/a.sqlite", [make_note(2, "new", "", .None)])).is_err()
+        assert cached_notes("/cache", "/a.sqlite")? == old
+    }
+}
+
+test "a cache line written by the Rust version can be read" {
+    provide { std.sys.MemFs } {
+        let line = "{\"id\":\"x-coredata://U/ICNote/p7\",\"db_id\":7,\"title\":\"T\",\"folder\":null,\"snippet\":\"s\",\"modified\":\"2026-01-01 00:00:00\",\"body\":\"b\\nc\"}\n"
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.write("/cache/notes.jsonl", std.bytes.of_str(line))?
+        std.sys.Fs.write("/cache/manifest.json", std.bytes.of_str("{\"tool\":\"ng\",\"db\":\"/a.sqlite\",\"notes\":1}"))?
+        let notes = cached_notes("/cache", "/a.sqlite")?
+        assert notes.len() == 1
+        assert notes[0].hit.db_id == 7 && notes[0].hit.folder_path.is_none() && notes[0].body == .Some("b\nc")
+    }
+}
+
+test "only the owner can read the cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ng-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let report = write_cache(dir.join("cache")?, "/a.sqlite", [])?
+        assert std.sys.Fs.stat(report.cache_file)?.mode & 0o777 == 0o600
+    }
+}

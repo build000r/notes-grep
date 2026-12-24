@@ -1,0 +1,121 @@
+namespace ng
+
+test "counts leave out deleted rows and tell notes, folders and accounts apart" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        assert read_stats()? == Stats { notes: 3, folders: 4, accounts: 2 }
+        assert count_notes_in([10, 11])? == 1
+        assert count_notes_in([])? == 0
+    }
+}
+
+test "notes come newest first, with their paths and decoded bodies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let notes = read_notes(true)?
+        assert [note.hit.db_id for note in notes] == [100, 102, 101]
+        assert notes[0] == Note {
+            hit: Hit {
+                id: "x-coredata://TEST-UUID/ICNote/p100",
+                db_id: 100,
+                title: "Stripe refund",
+                folder: .Some("Receipts"),
+                folder_path: .Some("Finance/Receipts"),
+                account_path: .Some("iCloud/Finance/Receipts"),
+                snippet: .Some("Receipt follow-up"),
+                modified: .Some("2026-05-09 06:13:20"),
+            },
+            body: .Some("Stripe refund\nonly the body says walrus"),
+        }
+        // A locked note is still listed, so its title can be found.
+        assert notes[1].hit.title == "Locked" && notes[1].body.is_none()
+        assert read_notes(false)?[0].body.is_none()
+    }
+}
+
+test "a store from before nested folders still lists its notes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        sql.exec_script("ALTER TABLE ZICCLOUDSYNCINGOBJECT RENAME COLUMN ZPARENT TO ZOLDPARENT")?
+        let hit = read_notes(false)?[0].hit.clone()
+        assert hit.folder == .Some("Receipts") && hit.folder_path.is_none() && hit.account_path.is_none()
+        assert (try read_folders()) == .Err(.Schema("missing folder column ZICCLOUDSYNCINGOBJECT.ZPARENT"))
+    }
+}
+
+test "folders are listed by account path" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let paths = [f.account_path.clone() for f in read_folders()?]
+        assert paths == ["iCloud/Finance", "iCloud/Finance/Receipts", "iCloud/Personal", "Work Mail/Finance"]
+    }
+}
+
+test "a note is found by its number or its full ID, but not by another store's ID" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        assert resolve_note("100")?.title == "Stripe refund"
+        assert resolve_note(" x-coredata://TEST-UUID/ICNote/p100 ")?.folder_id == .Some(11)
+        let refused = [
+            ("x-coredata://OTHER-UUID/ICNote/p100", "note not found: 'x-coredata://OTHER-UUID/ICNote/p100'"),
+            ("103", "note not found: '103'"),
+            ("10", "note not found: '10'"),
+            ("99999999999999999999", "numeric note database ID is out of range: '99999999999999999999'"),
+            ("p100", "note ID must be an x-coredata://.../ICNote/p... ID or an unambiguous numeric database ID"),
+            (" ", "note ID cannot be empty"),
+        ]
+        for (text, message) in refused {
+            assert (try resolve_note(text)) == .Err(.Command(message.clone()))
+        }
+    }
+}
+
+test "a damaged value is reported in words" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE other (id INTEGER PRIMARY KEY)")?
+        let missing = "cannot read the Notes database: a table or column ng needs is missing"
+        assert (try read_stats()) == .Err(.Command(missing))
+    }
+}
+
+/// How opening the store at `path` ends: `ok`, or the error.
+priv fn open_result(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { Db.Reader(path) } { let _ = read_stats()? }
+        "ok"
+    } catch {
+        Error.DatabaseMissing(_) => "missing",
+        Error.DatabaseOpen { reason, .. } => reason.clone(),
+        Error.Schema(detail) => detail.clone(),
+        e => e.message(),
+    }
+}
+
+test "a missing file, a folder, another database and a text file each fail differently" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/notes/folder")?
+        write_store("/notes/store.sqlite", store_sql())?
+        write_store("/notes/other.sqlite", "CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+        std.sys.Fs.write("/notes/plain.txt", std.bytes.of_str("not a database, but long enough to have a header if it were one"))?
+        assert open_result("/notes/store.sqlite") == "ok"
+        assert open_result("/notes/nowhere.sqlite") == "missing"
+        assert open_result("/notes/folder") == "it is a directory"
+        assert open_result("/notes/other.sqlite") == "missing ZICCLOUDSYNCINGOBJECT"
+        assert open_result("/notes/plain.txt").starts_with("cannot read Notes database at /notes/plain.txt: ")
+    }
+}
+
+test "the reader refuses every kind of write" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/notes")?
+        write_store("/notes/store.sqlite", store_sql())?
+        let before = std.sys.Fs.read("/notes/store.sqlite")?
+        provide { Db.Reader("/notes/store.sqlite") } {
+            assert (try sql.exec("DELETE FROM ZICNOTEDATA", [])).is_err()
+            assert (try sql.exec_script("DROP TABLE ZICNOTEDATA")).is_err()
+            assert read_stats()?.notes == 3
+        }
+        assert std.sys.Fs.read("/notes/store.sqlite")? == before
+        assert std.sys.Fs.list("/notes")?.len() == 1
+    }
+}

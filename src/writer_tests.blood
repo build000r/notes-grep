@@ -1,0 +1,78 @@
+namespace ng
+
+const TWO_ROWS: str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, note TEXT);
+INSERT INTO t VALUES (1, 'one', 1.5, 'keep'), (2, 'two', 2.5, 'keep');"
+
+priv fn read_row(path: str, id: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    read_text(path, "SELECT name || '|' || score || '|' || COALESCE(note, 'null') FROM t WHERE id = $id")?
+}
+
+test "Writer commits a single-row update to an auto-vacuum WAL store" {
+    provide { std.sys.Host, SystemSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("ng-writer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.sqlite")?
+        make_core_data_store(path, TWO_ROWS)?
+        provide { Writer.System(path) } {
+            let changed = Writer.update(
+                "UPDATE t SET name = ?1, score = ?2, note = ?3 WHERE id = ?4",
+                [.Text("Café 'quoted'; --"), .Real(9.25), .Null, .Int(1)],
+            )?
+            assert changed == 1
+        }
+        assert read_row(path, 1)? == "Café 'quoted'; --|9.25|null"
+        assert read_row(path, 2)? == "two|2.5|keep"
+    }
+}
+
+test "Writer rolls back when an update matches zero or several rows" {
+    provide { std.sys.Host, SystemSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("ng-writer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.sqlite")?
+        make_core_data_store(path, TWO_ROWS)?
+        provide { Writer.System(path) } {
+            assert Writer.update("UPDATE t SET name = 'x' WHERE id = ?1", [.Int(99)])? == 0
+            assert Writer.update("UPDATE t SET name = 'x'", [])? == 2
+        }
+        assert read_row(path, 1)? == "one|1.5|keep"
+        assert read_row(path, 2)? == "two|2.5|keep"
+    }
+}
+
+test "Writer reports SQLite's own message and leaves the store alone" {
+    provide { std.sys.Host, SystemSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("ng-writer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.sqlite")?
+        make_core_data_store(path, TWO_ROWS)?
+        provide { Writer.System(path) } {
+            let result = try Writer.update("UPDATE missing SET name = 'x'", [])
+            assert result == .Err(.Command("no such table: missing"))
+        }
+        provide { Writer.System(dir.join("nowhere/store.sqlite")?) } {
+            let result = try Writer.update("UPDATE t SET name = 'x'", [])
+            assert result == .Err(.Command("unable to open database file"))
+        }
+        assert read_row(path, 1)? == "one|1.5|keep"
+    }
+}
+
+test "bsqlite still refuses to write an auto-vacuum store" {
+    // The reason `Writer.System` exists. If this starts failing, Blood's own engine can take over the writes.
+    provide { std.sys.Host, SystemSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("ng-writer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.sqlite")?
+        make_core_data_store(path, TWO_ROWS)?
+        let refusal = try {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            db.exec_params("UPDATE t SET name = 'x' WHERE id = 1", [])?
+            "wrote"
+        } catch {
+            e => bsqlite.error_text(e),
+        }
+        assert refusal == "unsupported SQLite feature"
+    }
+}

@@ -1,0 +1,147 @@
+/// Whole command lines, run against a store on an in-memory filesystem.
+namespace ng
+
+const TITLES_ONLY: str = "only titles and snippets were searched; run ng index to include the text of notes"
+
+/// What a command line printed and how it ended.
+@derive(Eq, Show)
+priv struct Outcome {
+    code: u8
+    out: str
+    err: str
+}
+
+/// Runs `line`, split at spaces, on a fresh store and with no cache, after running the lines in `before`.
+priv fn ng_after(before: [str], line: str) -> Outcome needs { SystemSqlite } fails { std.sys.IoError, bsqlite.Error, std.Malformed } {
+    let env = std.sys.EnvMap.from([("HOME", "/home/me"), ("NG_NOTES_DB", "/notes/store.sqlite")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/notes")?
+        write_store("/notes/store.sqlite", store_sql())?
+        write_store("/notes/other.sqlite", "CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+        std.sys.Fs.make_dir_all("/broken")?
+        std.sys.Fs.write("/broken/notes.jsonl", std.bytes.of_str(""))?
+        std.sys.Fs.write("/broken/manifest.json", std.bytes.of_str("{"))?
+        let store = std.sys.Fs.read("/notes/store.sqlite")?
+        for earlier in before {
+            assert run_line([word.clone() for word in earlier.split(" ")]) == 0
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        let code = run_line([word.clone() for word in line.split(" ")])
+        // Nothing here passes `--apply` with a real change, so the store has to be as it was.
+        assert std.sys.Fs.read("/notes/store.sqlite")? == store
+        Outcome { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn ng_line(line: str) -> Outcome needs { SystemSqlite } fails { std.sys.IoError, bsqlite.Error, std.Malformed } { ng_after([], line)? }
+
+priv fn printed(out: str) -> Outcome { Outcome { code: 0, out: out.clone(), err: "" } }
+
+test "ng stats and ng doctor count what is in the store" {
+    provide { SystemSqlite } {
+        assert ng_line("stats")? == printed("notes: 3\nfolders: 4\naccounts: 2\n")
+        assert ng_line("stats --json")? == printed("{\n  \"notes\": 3,\n  \"folders\": 4,\n  \"accounts\": 2\n}\n")
+        let doctor = ng_line("doctor")?
+        assert doctor.out == "status: ok\ndb: /notes/store.sqlite\nnotes: 3\nfolders: 4\ncache: none\nnext: ng index\n"
+        let indexed = ng_after(["index"], "doctor")?
+        assert indexed.out.ends_with("cache: 3 notes, indexed 1970-01-01 00:00:00\nnext: ng search \"query\"\n")
+    }
+}
+
+test "body text is found once ng index has run" {
+    provide { SystemSqlite } {
+        let before = ng_line("search walrus")?
+        assert before.code == 1 && before.err == "ng: hint: $TITLES_ONLY\n"
+        assert before.out == "hits: 0\nnext: try ng index, ng search \"walrus\" --json, or ng doctor\n"
+        let hit = "x-coredata://TEST-UUID/ICNote/p100  iCloud/Finance/Receipts  Stripe refund\n  only the body says walrus\n"
+        assert ng_after(["index"], "search walrus")? == printed("hits: 1\n$hit")
+    }
+}
+
+test "a search says what it could not see, but never with --quiet" {
+    provide { SystemSqlite } {
+        assert ng_after(["index"], "search refund")?.err == ""
+        assert ng_after(["index"], "search e --limit 1")?.err == "ng: hint: more notes match; raise --limit to see them, or use --count\n"
+        assert ng_after(["index"], "search refund -f finance")?.err == "ng: hint: no notes are in folder 'finance'; see ng folder list\n"
+        assert ng_line("search refund -f finance --quiet")? == Outcome { code: 1, out: "", err: "" }
+    }
+}
+
+test "a broken cache stops a search, and ng doctor says how to replace it" {
+    provide { SystemSqlite } {
+        let search = ng_line("search refund --cache-dir /broken")?
+        assert search.code == 1 && search.err.starts_with("ng: failed to read cache /broken/manifest.json: ")
+        assert ng_line("doctor --cache-dir /broken")?.out.ends_with("cache: unreadable\nnext: ng index\n")
+        assert ng_after(["index --cache-dir /broken"], "search refund --cache-dir /broken --count")? == printed("1\n")
+    }
+}
+
+test "ng index says what it wrote" {
+    provide { SystemSqlite } {
+        let report = ng_line("index --cache-dir /cache")?
+        assert report == printed("index: ok\nnotes: 3\nbody-notes: 2\ncache: /cache/notes.jsonl\nscope: title+snippet+body cache\n")
+    }
+}
+
+test "each search output mode prints only what it promises" {
+    provide { SystemSqlite } {
+        assert ng_after(["index"], "search refund --count")? == printed("1\n")
+        assert ng_after(["index"], "search refund --id-only")? == printed("x-coredata://TEST-UUID/ICNote/p100\n")
+        assert ng_after(["index"], "search refund --quiet")? == printed("")
+        assert ng_after(["index"], "search nothing --quiet")? == Outcome { code: 1, out: "", err: "" }
+        assert ng_after(["index"], "search nothing --count")? == Outcome { code: 1, out: "0\n", err: "" }
+        assert ng_after(["index"], "search nothing --json")? == Outcome { code: 1, out: "[]\n", err: "" }
+        let hits = std.json.decode<Vec<Hit>>(ng_line("search e --json --limit 2")?.out)?
+        assert [hit.db_id for hit in hits] == [100, 102]
+    }
+}
+
+test "failures go to standard error with their own exit code" {
+    provide { SystemSqlite } {
+        let missing = ng_line("stats --db /notes/nowhere.sqlite")?
+        assert missing == Outcome {
+            code: 2,
+            out: "",
+            err: "ng: Notes database not found at /notes/nowhere.sqlite. Grant Terminal/your agent Full Disk Access or pass --db PATH.\n",
+        }
+        let other = ng_line("stats --db /notes/other.sqlite")?
+        assert other.code == 3 && other.err == "ng: Notes database schema is not recognized: missing ZICCLOUDSYNCINGOBJECT\n"
+        assert ng_line("folder mv Nowhere x")? == Outcome { code: 1, out: "", err: "ng: folder path not found: 'Nowhere'. See ng folder list.\n" }
+        assert ng_line("search x --limit many")?.code == 2
+    }
+}
+
+test "ng alone reports a problem instead of failing" {
+    provide { SystemSqlite } {
+        let ready = ng_line("--json")?
+        assert ready.code == 0 && ready.out.contains("\"status\": \"ready\"")
+        assert ng_line("--db /notes/nowhere.sqlite")?.out.starts_with("ng: missing-notes-db\n")
+        assert ng_line("--db /notes/other.sqlite")?.out.starts_with("ng: unrecognized-notes-schema\n")
+    }
+}
+
+test "moves print a plan and change nothing without --apply" {
+    provide { SystemSqlite } {
+        let folder = "folder-move: dry-run\nsource: iCloud/Finance\ntarget: iCloud/Personal/Money\nchanged: true\ndescendant-folders: 1\nnotes: 1\nnext: rerun with --apply to write this folder move\n"
+        assert ng_line("folder mv iCloud/Finance Personal/Money")? == printed(folder)
+        let note = ng_line("note mv 100 Personal")?
+        assert note.code == 0 && note.out.contains("source-folder: iCloud/Finance/Receipts\ntarget-folder: iCloud/Personal\nchanged: true\napplied: false\n")
+    }
+}
+
+test "--apply on a move that changes nothing never opens the store for writing" {
+    provide { SystemSqlite } {
+        // The writer uses the system SQLite library, which cannot see this in-memory file and would fail.
+        let same = ng_line("folder mv Personal Personal --apply")?
+        assert same == printed("folder-move: ok\nsource: iCloud/Personal\ntarget: iCloud/Personal\nchanged: false\ndescendant-folders: 0\nnotes: 1\n")
+        let real = ng_line("folder mv Personal Private --apply")?
+        assert real == Outcome { code: 1, out: "", err: "ng: unable to open database file\n" }
+    }
+}
+
+test "ng open checks the ID before starting Notes" {
+    provide { SystemSqlite } {
+        assert ng_line("open x-coredata://TEST-UUID/ICNote/p100")? == printed("open: ok\n")
+        assert ng_line("open https://example.com")? == Outcome { code: 1, out: "", err: "ng: note ID must be an x-coredata://.../ICNote/p... ID\n" }
+    }
+}

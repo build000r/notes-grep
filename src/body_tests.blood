@@ -1,0 +1,58 @@
+namespace ng
+
+test "a note of any length comes back without the bytes around it" {
+    // Up to 127 bytes, the length in front of the text is one byte that can pass for a letter, a tab or a line
+    // break. A decoder that only looks for readable chunks returns that byte too.
+    let text = ""
+    for i in 0..300 {
+        text.push(if i % 7 == 6 { " w" } else { "n" })
+        assert decode_body(note_blob(text))? == .Some(text.clone())
+    }
+}
+
+test "any text survives the trip through a note body" (seed: u64, mut random: std.Tape) {
+    for _ in 0..20 {
+        let text = random_text(mut random, 200)
+        assert decode_body(note_blob(text))? == clean_text(text)
+    }
+}
+
+test "line breaks become uniform and trailing space goes" {
+    assert clean_text("  a \r\nb\u{2028}\tc\u{85}\n") == .Some("a\nb\n\tc")
+    assert clean_text(" \n\t") == .None
+}
+
+test "text in an unfamiliar place is still found" {
+    let elsewhere = wire_field(9, wire_field(4, "grocery list\nmilk and eggs"))
+    elsewhere.push_bytes(wire_field(7, "public.utf8"))
+    assert decode_body(std.compress.gzip.compress(elsewhere))? == .Some("grocery list\nmilk and eggs")
+}
+
+test "a locked note is refused, not guessed at" {
+    let ciphertext: Vec<u8> = [0, 255, 23, 192, 255, 238]
+    assert (try decode_body(ciphertext)).is_err()
+}
+
+test "text nested deeper than the limit does not exhaust the stack" {
+    let message = wire_field(1, "deep text")
+    for _ in 0..2_000 {
+        message = wire_field(4, message)
+    }
+    let _ = decode_body(std.compress.gzip.compress(message))?
+    let shallow = wire_field(4, wire_field(4, wire_field(1, "deep text")))
+    assert decode_body(std.compress.gzip.compress(shallow))? == .Some("deep text")
+}
+
+test "damaged messages decode to something or nothing, and always finish" (seed: u64, mut random: std.Tape) {
+    for _ in 0..20 {
+        let message = wire_field(2, wire_field(3, wire_field(2, random_text(mut random, 60))))
+        for _ in 0..random.uint_span(1, 6) {
+            message[random.pick(message.len())] = random.pick(256).to_u8()
+        }
+        message.truncate(random.uint_span(0, message.len()))
+        if decode_body(std.compress.gzip.compress(message))? is .Some(text) {
+            assert !trim_space(text).is_empty()
+            assert text.len() <= message.len()
+        }
+    }
+}
