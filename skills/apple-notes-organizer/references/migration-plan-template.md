@@ -86,7 +86,7 @@ Use when the source folder must be emptied in one sustained run.
 - Shared folders:
 - Cross-account material:
 - Ambiguous folders:
-- Folders that need to be created manually:
+- Folders that the user has to create in Notes:
 
 ## Apply Gate
 - Batch:

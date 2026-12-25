@@ -11,10 +11,9 @@ only when the source folder count is zero, or every remaining item has a
 specific blocker such as missing destination support, locked/shared state,
 cross-account constraints, or user-deferred review.
 
-The agent's job is not to be perfectly clairvoyant. It is to make the best
-available categorization decision, preserve evidence, use guarded dry-runs, and
-route low-signal captures to an honest fallback bucket instead of leaving the
-Inbox as a permanent junk drawer.
+Make the best decision that the evidence allows, keep the evidence, and dry-run
+every move. Send notes that say too little to an honest fallback folder instead
+of leaving them in the Inbox.
 
 ## One-Shot Loop
 
@@ -60,12 +59,14 @@ is much stronger.
    - `Writing/Session Notes`
    - `Someday/Review`
 
-Choose a fallback that honestly represents uncertainty. Do not pretend a vague
-capture is a real project note just to make the folder tree look smarter.
+Choose a fallback whose name admits the doubt. Do not file a vague note under a
+project just to make the folder tree look tidy.
 
 ## Artifacts To Save
 
-Write these files under a run directory for every full-drain cleanup:
+Write these files for every full-drain cleanup. They hold titles and text from
+the user's notes, so put them in a private folder outside any git repository,
+and offer to delete them when the work is done:
 
 - `classification.json`: one row per source note with note id, title, source,
   target, rule kind, score/confidence, and evidence.
@@ -75,8 +76,8 @@ Write these files under a run directory for every full-drain cleanup:
 - `completion-evidence.json`: source count, total note count, dry-run/apply
   counts, destination summary, and blockers.
 
-These artifacts matter because a note database cleanup is a stateful migration,
-not a chat answer.
+They let you, or a later session, check what happened to each note and move it
+back.
 
 ## Completion Audit
 
@@ -110,6 +111,6 @@ For any note database, adapt the destination names but keep the shape:
 - `Archive`: closed, imported, stale, or low-signal material.
 - `Raw Captures` or `Review`: honest fallback for weak evidence.
 
-The folder names are not the skill. The skill is the persistent migration loop:
-classify all, dry-run all, apply only passed records, reindex, and prove the
+Whatever the folders are called, the loop stays the same: classify every note,
+dry-run every move, apply the ones that passed, reindex, and show that the
 source folder is empty.
