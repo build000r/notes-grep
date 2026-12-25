@@ -127,7 +127,7 @@ absolute() {
     # shellcheck disable=SC2088
     case "$1" in
         /*) printf '%s\n' "$1" ;;
-        "~/"*) printf '%s\n' "$HOME/${1#??}" ;;
+        "~" | "~/"*) printf '%s\n' "$HOME${1#?}" ;;
         *) printf '%s\n' "$PWD/$1" ;;
     esac
 }
@@ -223,9 +223,10 @@ find_blood() {
     local clang name="blood-$BLOOD-macos-arm64.tar.gz"
     xcode-select -p >/dev/null 2>&1 ||
         die "building ng needs Apple's command line tools. Run xcode-select --install, then run this again."
-    clang="$(clang --version 2>/dev/null | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -n 1)"
+    # A clang that fails, as it does until the Xcode license is accepted, counts as none.
+    clang="$(clang --version 2>/dev/null | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -n 1 || true)"
     [ "${clang:-0}" -ge 16 ] ||
-        die "building ng needs Clang 16 or later, and this Mac has ${clang:-none}. Update the command line tools in System Settings > General > Software Update."
+        die "building ng needs Clang 16 or later, and this Mac has ${clang:-none that runs}. Check what clang --version says, or update the command line tools in System Settings > General > Software Update."
     blood="$HOME/.blood/toolchains/v$BLOOD/blood"
     if [ -x "$blood" ]; then return 0; fi
     need_space 1024
@@ -324,10 +325,12 @@ install_completions() {
         zsh) file="$share_dir/zsh/site-functions/_ng" ;;
         *) return 0 ;;
     esac
-    mkdir -p "${file%/*}"
-    "$bin_dir/ng" --completions "$shell" >"$file"
-    remember "$file"
-    ok "Added completions for $shell: $file"
+    if { mkdir -p "${file%/*}" && "$bin_dir/ng" --completions "$shell" >"$file"; } 2>/dev/null; then
+        remember "$file"
+        ok "Added completions for $shell: $file"
+    else
+        warn "could not write completions for $shell to $file"
+    fi
 }
 
 install_skill() {
@@ -367,11 +370,18 @@ install_skill() {
 }
 
 check_path() {
-    local other line="export PATH=\"$bin_dir:\$PATH\"" profile="" name shell="${SHELL:-}"
+    local first="" other line="export PATH=\"$bin_dir:\$PATH\"" profile="" name shell="${SHELL:-}"
+    while IFS= read -r other; do
+        if [ -z "$first" ]; then first="$other"; fi
+        if [ -z "$other" ] || [ "$other" -ef "$bin_dir/ng" ]; then continue; fi
+        case "$("$other" --version 2>/dev/null </dev/null | head -n 1 || true)" in
+            "ng "[0-9]*) warn "there is another copy of ng at $other" ;;
+            *) warn "$other is a different program with the same name (Angular's command line tool is also called ng). Typing ng runs whichever comes first in PATH." ;;
+        esac
+    done <<<"$(type -aP ng || true)"
     case ":$PATH:" in
         *":$bin_dir:"*)
-            other="$(command -v ng || true)"
-            if [ "$other" != "$bin_dir/ng" ]; then warn "typing ng runs $other, which comes first in PATH"; fi
+            if [ "$first" != "$bin_dir/ng" ]; then warn "typing ng runs $first, which comes first in PATH"; fi
             return 0
             ;;
     esac

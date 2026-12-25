@@ -180,6 +180,8 @@ def test_source_folder(mac):
 def test_archive_needs_no_network(mac):
     (mac.served / "latest").unlink()
     mac.install("--archive", mac.archive, "--prefix", "with space").has(mac.root / "with space/bin/ng")
+    mac.install("--archive", mac.archive, "--prefix=~").has(mac.home / "bin/ng")
+    assert not (mac.root / "~").exists()
     assert not (mac.served / "log").exists()
     mac.install(ok=False).says("cannot reach github.com")
     mac.install("--archive", SCRIPT, ok=False).says("cannot unpack")
@@ -200,9 +202,20 @@ def test_other_ng(mac):
     mac.install("--force").has(other)
 
 
-def test_other_ng_first_in_path(mac):
-    mac.stub("ng", "#!/bin/sh\n")
-    mac.install(PATH=f"{mac.env['PATH']}:{mac.home}/.local/bin").says(f"typing ng runs {mac.tools}/ng")
+def test_other_ng_in_path(mac):
+    mine, base = f"{mac.home}/.local/bin", mac.env["PATH"]
+    mac.stub("ng", "#!/bin/sh\necho Angular CLI: 21.0.0\n")
+    mac.install(PATH=f"{base}:{mine}").says(f"{mac.tools}/ng is a different program", f"typing ng runs {mac.tools}/ng, which comes first")
+    mac.install("--force", PATH=f"{mine}:{base}").says(f"{mac.tools}/ng is a different program")
+    assert "comes first in PATH\n" not in mac.err
+    mac.stub("ng", "#!/bin/sh\necho ng 0.1.0\n")
+    mac.install("--force", PATH=f"{mine}:{base}").says(f"another copy of ng at {mac.tools}/ng")
+
+
+def test_completions_that_cannot_be_written(mac):
+    (mac.home / ".local").mkdir()
+    (mac.home / ".local/share").touch()
+    mac.install().has(mac.home / ".local/bin/ng").says("could not write completions for zsh", "(40 notes)")
 
 
 def test_unsupported_macs(mac):
@@ -223,6 +236,8 @@ def test_no_command_line_tools(mac):
     mac.stub("xcode-select", "#!/bin/sh\n")
     mac.stub("clang", "#!/bin/sh\necho Apple clang version 15.0.0\n")
     mac.install("--from-source", ok=False).says("Clang 16 or later, and this Mac has 15")
+    mac.stub("clang", "#!/bin/sh\necho 'You have not agreed to the Xcode license.' >&2\nexit 69\n")
+    mac.install("--from-source", ok=False).says("Clang 16 or later, and this Mac has none that runs")
 
 
 def test_skill(mac):
