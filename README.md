@@ -89,7 +89,7 @@ next: rerun with --apply to write this folder move
 
 With `--apply` it does what the plan says. `ng note mv NOTE_ID FOLDER` does the same for one note. `ng` refuses moves to another account, moves that would create a loop or a second folder with the same name, and anything to do with Recently Deleted and Smart Folders.
 
-**`--apply` writes to the database of Notes, and Apple does not document that database.** Quit Notes and back up `~/Library/Group Containers/group.com.apple.notes` first. This version has been tested on made-up databases only, one of them created with Apple's Core Data. Nobody has checked whether iCloud passes such a move on to your other devices.
+**`--apply` writes to the database of Notes, and Apple does not document that database.** Quit Notes and back up `~/Library/Group Containers/group.com.apple.notes` first. Moves have been tested on made-up databases only, one of them created with Apple's Core Data. Nobody has checked whether iCloud passes a move on to your other devices.
 
 ## Limits
 
