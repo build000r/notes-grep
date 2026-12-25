@@ -353,11 +353,20 @@ case "$*" in *build000r/notes-grep*) ;; *) exec /usr/bin/curl "$@" ;; esac
     assert not (mac.home / ".blood").exists() and not (mac.home / ".cache").exists(), "the compiler stayed behind"
 
 
+def reset_signals():
+    """A CI runner can start its jobs with signals ignored. Every program started from here would then ignore them too."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) == signal.SIG_IGN:
+            print(f"note: this process was started with {number.name} ignored")
+            signal.signal(number, signal.SIG_DFL)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("archive", type=lambda path: pathlib.Path(path).resolve(), help="made by scripts/package.sh")
     parser.add_argument("--full", action="store_true", help="also download Blood and build with it")
     args = parser.parse_args()
+    reset_signals()
     tests = {name[5:]: test for name, test in globals().items() if name.startswith("test_")}
     if args.full:
         tests["full build"] = full_build
