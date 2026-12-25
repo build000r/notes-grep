@@ -69,6 +69,7 @@ Blood remembers the result of a test that touches nothing outside the program, a
 - One Mac: an Apple M4 with 10 cores and 24 GB of memory, with macOS 26.6.2, Blood 0.0.22, cargo 1.93.1 and Apple clang 17.0.0.
 - Other programs were running. The load average was between 10 and 25 during the builds and 5 during the runs. The two versions took turns, so both had the same disturbance.
 - Both were built with their compiler's default release settings.
+- The Rust version was also measured alone, before the rewrite began. The medians agree with the ones above: 54.1 s for a release build from nothing, and after a one-line edit 0.3 s for a type check and 3.0 s for all tests. One run of all tests from nothing took 23.6 s.
 - The programs are not equal inside. The Rust version contains a copy of SQLite written in C. The Blood version reads with `bsqlite`, which is written in Blood, and writes with the SQLite library of macOS. The test suites also differ: the Rust one has 73 tests, the Blood one 86.
 - The builds are of commit `90a0fbf`. The runs are of `58a610c`, which differs from it only in two messages.
 
@@ -89,7 +90,7 @@ What did not:
 - `bsqlite` has to lock a database in WAL mode to read it, so it cannot open a write-protected copy of the Notes database. The Rust version could. `bsqlite` also has no `WITH RECURSIVE`.
 - Running the tests is slow. Skipping helps little here, because most of the tests touch files or SQLite or use the `regex` package, and those run every time.
 - The compiler needs a lot of memory: see the table above.
-- `~/.cache/blood` grows outside the project, and deleting `.blood/` does not empty it. Neither does `blood cache prune`, which looks only at `.blood/`.
+- `~/.cache/blood` grows outside the project, and deleting `.blood/` does not empty it. `blood cache prune --max-gb N` limits it.
 - A Mac that has never built a Blood project needs `blood pkg fetch` before the first `blood build`.
 - There is no code formatter yet.
 - On a Mac, the compiler needs macOS 15 and Apple silicon, so `ng` lost its Intel version.
