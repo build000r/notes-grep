@@ -29,6 +29,37 @@ test "a cache from another store is not used" {
     }
 }
 
+test "a relative store path is kept in full, and one that was not kept in full is not trusted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ng-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = dir.join("cache")?
+        // Any file that is there will do as the store: only its path matters here.
+        let store = "package.blood"
+        let _ = write_cache(cache, store, [make_note(1, "kept", "", .None)])?
+        assert read_cache(cache, store)?.is_some()
+        assert read_cache(cache, std.sys.Fs.resolve(store)?)?.is_some()
+        std.sys.Fs.write("$cache/manifest.json", std.bytes.of_str("{\"db\":\"$store\"}"))?
+        assert read_cache(cache, store)?.is_none()
+    }
+}
+
+test "wherever an index run is cut short, notes are never taken for those of another store" {
+    let cut_short: u64 = 0
+    let finished: u64 = 0
+    for step in 1..60 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+            let _ = write_cache("/cache", "/a.sqlite", [make_note(1, "of a", "", .None)])?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: step })
+            if (try write_cache("/cache", "/b.sqlite", [make_note(2, "of b", "", .None)])).is_err() { cut_short += 1 } else { finished += 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if read_cache("/cache", "/a.sqlite")? is .Some(cache) { assert cache.notes[0].hit.title == "of a" }
+            if read_cache("/cache", "/b.sqlite")? is .Some(cache) { assert cache.notes[0].hit.title == "of b" }
+        }
+    }
+    assert cut_short > 3 && finished > 0
+}
+
 test "a damaged cache is refused with the line and the way out" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let _ = write_cache("/cache", "/a.sqlite", [make_note(1, "kept", "", .None)])?

@@ -131,9 +131,10 @@ def add_account(con, pk, name, record):
            ZUSERRECORDNAME=record, ZMARKEDFORDELETION=0)
 
 
-def add_folder(con, pk, title, parent, account, deleted=0):
+def add_folder(con, pk, title, parent, account, deleted=0, kind=0):
+    """`kind` is 0 for an ordinary folder, 1 for Recently Deleted and 3 for a Smart Folder."""
     insert(con, "ZICCLOUDSYNCINGOBJECT", Z_PK=pk, Z_ENT=ENT_FOLDER, Z_OPT=1, ZTITLE2=title,
-           ZPARENT=parent, ZACCOUNT8=account, ZMARKEDFORDELETION=deleted)
+           ZPARENT=parent, ZACCOUNT8=account, ZMARKEDFORDELETION=deleted, ZFOLDERTYPE=kind)
 
 
 def add_note(con, pk, title, snippet, folder, modified, blob=None, deleted=0):

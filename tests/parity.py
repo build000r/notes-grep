@@ -62,6 +62,8 @@ def edge(path):
     ]
     for pk, title, parent, account in folders:
         add_folder(con, pk, title, parent, account, deleted=1 if pk == 39 else 0)
+    for pk, title, parent, kind in [(44, "Recently Deleted", None, 1), (45, "Old project", 44, 0), (46, "Unpaid", None, 3)]:
+        add_folder(con, pk, title, parent, 1, kind=kind)
 
     now = 780_000_000
     big = "\n".join(f"line {i} of a long note about tides and timetables" for i in range(20_000))
@@ -171,7 +173,7 @@ STORES = {
     "cycles": cycles,
     "legacy": lambda p: without(p, "ZPARENT", "ZACCOUNT8", "ZPARENTMODIFICATIONDATE"),
     "no-opt": lambda p: without(p, "Z_OPT"),
-    "no-dates": lambda p: without(p, "ZPARENTMODIFICATIONDATE", "ZFOLDERMODIFICATIONDATE"),
+    "no-dates": lambda p: without(p, "ZPARENTMODIFICATIONDATE", "ZFOLDERMODIFICATIONDATE", "ZFOLDERTYPE"),
     "no-names": lambda p: without(p, "ZUSERRECORDNAME"),
     "no-metadata": lambda p: drop_table(p, "Z_METADATA"),
     "no-bodies": lambda p: drop_table(p, "ZICNOTEDATA"),
@@ -285,7 +287,7 @@ def search_cases():
         yield Case("contract", "search", "--regex", "--", bad, stderr="nonempty")
 
     folders = [
-        "Finance", "Finance/Receipts", "Finance/Receipts/2026", "iCloud", "iCloud/Finance", "iCloud/Finance/Receipts", "Work Mail",
+        "Finance", "Finance/Receipts", "Finance/Receipts/2026", "Receipts/2026", "2026", "iCloud", "iCloud/Finance", "iCloud/Finance/Receipts", "Work Mail",
         "Work Mail/Finance", "finance", "Personal/finance", "Receipts", "Fin", "Finance/", "/Finance", "", "Slash/Inside", "Slash", "a%b_c",
         "  padded  ", "padded", "Trash", "In trash", "account:3", "account:4", "account:777", "unknown-account", "account:3/Nameless",
         "Orphan", "Straße", "ΟΔΟΣ", "Empty", "nowhere",
@@ -294,7 +296,7 @@ def search_cases():
         for cached in (False, True):
             yield Case("edge", "search", "", "--folder", folder, "--json", "-n", "500", cache=cached)
             yield Case("edge", "search", "needle", "-f", folder, "--id-only", cache=cached)
-    for folder in ("iCloud", "iCloud/Work", "Work", "Work/Clients", "iCloud/Work/Clients/Acme", "On My Mac", "Archive"):
+    for folder in ("iCloud", "iCloud/Work", "Work", "Work/Clients", "Clients", "iCloud/Work/Clients/Acme", "On My Mac", "Archive"):
         for cached in (False, True):
             yield Case("bench", "search", "the", "--folder", folder, "--count", cache=cached)
             yield Case("bench", "search", "the", "--folder", folder, "--sort", "title", "--json", cache=cached)
@@ -406,6 +408,11 @@ def open_cases(root):
 
 def different_on_purpose():
     yield Case("no-bodies", "search", "stripe", "--count", why="a title search no longer needs the body table", blood=(0, b"1\n"))
+    why = "Recently Deleted and Smart Folders are left alone"
+    for target in ("Recently Deleted", "Recently Deleted/Old project", "Unpaid"):
+        yield Case("edge", "note", "mv", "100", target, "--json", why=why, blood=(1, b""))
+        yield Case("edge", "folder", "mv", target, "Personal/x", why=why, blood=(1, b""))
+        yield Case("edge", "folder", "mv", "Empty", f"{target}/x", why=why, blood=(1, b""))
     for cached in (False, True):
         yield Case("edge", "search", "οδοσ", "--count", cache=cached, why="both Greek sigmas match each other",
                    blood=(0, b"2\n" if cached else b"1\n"))
@@ -473,7 +480,7 @@ def apply_cases():
     yield "missing column", "no-opt", ["folder", "mv", "Finance", "Money", "--apply"], None
     yield "missing column, no change", "no-opt", ["folder", "mv", "Finance", "Finance", "--apply"], None
     yield "missing date column", "no-dates", ["note", "mv", "1", "Personal", "--apply"], None
-    yield "hostile names", "edge", ["folder", "mv", f"Red{ESC}[31m\nAlert\nx", "Calm", "--apply"], None
+    yield "hostile names", "edge", ["folder", "mv", f"Red{ESC}[31m\r\nAlert\nx", "Calm", "--apply"], None
     yield "null version", "edge", ["note", "mv", "100", "iCloud/Empty", "--apply"], "null-opt"
     yield "large store", "bench", ["folder", "mv", "iCloud/Work", "iCloud/Archive/Work", "--apply", "--json"], None
 
@@ -606,6 +613,8 @@ class Suite:
             why = "ng doctor also describes the cache"
         if err != (err := without_folder_tip(err)):
             why = "an unknown folder is answered with the command that lists them"
+        if rust_out != out and code < 2 and case.has("--folder", "-f") and (code, out) == self.search_below(case):
+            rust_code, rust_out, why = code, out, "--folder with the name of a nested folder covers its subfolders"
         if rust_out != out and case.has("--regex", "-e", "-ev") and self.differ_in_snippets(case, rust_out, out):
             out, why = rust_out, "--regex shows the body line that matched"
         if hints and (case.has("--quiet", "-q", "-cq", "-lq") or not case.has("search", "grep", "find")):
@@ -624,6 +633,30 @@ class Suite:
                 self.differ(why)
                 return
         self.record(str(case), ok, f"   rust  {rust_code} {rust_out[-700:]!r} {rust_err[-400:]!r}\n   blood {code} {out[-700:]!r} {err[-400:]!r}")
+
+    def search_below(self, case):
+        """What a search with `--folder` should print: whatever the Rust version finds without it, less the notes
+        that do not have the folder's names one after the other in their path."""
+        folder, limit, rest = None, 20, []
+        args = iter(case.args)
+        for arg in args:
+            if arg in ("--folder", "-f"):
+                folder = next(args)
+            elif arg in ("--limit", "-n"):
+                limit = max(1, min(int(next(args)), 10_000))
+            elif arg not in ("--json", "--id-only", "--count"):
+                rest.append(arg)
+        cache = self.rust.root / "caches" / case.cache_writer / case.store if case.cache else self.rust.root / "no-cache" / "below"
+        everything = ["--json", *rest[:1], "--limit", "10000", *rest[1:]]
+        hits = json.loads(self.rust.run(everything, self.rust.stores / f"{case.store}.sqlite", cache)[1])
+        hits = [hit for hit in hits if f"/{folder}/" in f"/{hit.get('account_path', hit['folder'])}/"]
+        if case.has("--count"):
+            out = f"{len(hits)}\n"
+        elif case.has("--id-only"):
+            out = "".join(f"{hit['id']}\n" for hit in hits[:limit])
+        else:
+            out = json.dumps(hits[:limit], indent=2, ensure_ascii=False) + "\n"
+        return (0 if hits else 1), out.encode()
 
     def differ_in_snippets(self, case, old, new):
         """Whether two results of a --regex search differ in snippets alone, and each new one is text of its note."""
@@ -666,6 +699,21 @@ class Suite:
             self.blood.run(args, folder / "store.sqlite", self.blood.root / "quiet-cache")
             left = sorted(p.name for p in folder.iterdir())
             self.record(f"ng {' '.join(args)} leaves nothing beside the store", left == ["store.sqlite"], f"   found {left}")
+
+    def check_overlapping_runs(self, runs=60):
+        """Agents index and search at the same time. In the Rust version, half of such index runs failed, and some
+        searches read a cache that was only partly written."""
+        db, cache = self.blood.stores / "bench.sqlite", self.blood.root / "shared-cache"
+        self.blood.run(["index"], db, cache)
+
+        def run(i):
+            if i % 3:
+                return self.blood.run(["index"], db, cache)[0] == 0
+            return self.blood.run(["search", "", "--count"], db, cache) == (0, b"1000\n", b"")
+
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            good = sum(pool.map(run, range(runs)))
+        self.record("overlapping index runs and searches", good == runs, f"   {runs - good} of {runs} went wrong")
 
     def check_reads_during_writes(self, rounds=150):
         """Notes keeps writing while `ng` reads. Every commit moves a note between two folders, so a torn read shows."""
@@ -776,6 +824,7 @@ def main():
                 done.result()
         suite.check_reads_change_nothing()
         suite.check_reads_during_writes()
+        suite.check_overlapping_runs()
 
     for failure in suite.failures[:40]:
         print(f"FAIL {failure}")

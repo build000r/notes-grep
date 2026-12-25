@@ -61,17 +61,26 @@ pub fn write_cache(dir: str, db: str, notes: Vec<Note>) -> IndexReport needs { s
     let manifest = Manifest {
         body_notes,
         cache_file: cache_file.clone(),
-        db: db.clone(),
+        // Relative to another folder, the same path can be another store.
+        db: if db.starts_with("/") { db.clone() } else { std.sys.Fs.resolve(db)? },
         indexed_at_unix: std.sys.Clock.wall().ns / 1_000_000_000,
         notes: notes.len(),
         tool: "ng",
     }
 
-    // Both files are complete on disk before either takes its place, so an interrupted run leaves the old
-    // cache working and does not pair new notes with an old manifest.
+    // One run at a time, because two would write into the same unfinished files. The lock ends with the process.
     std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.open(std.path.join(dir, "index.lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+
+    // Both files are complete on disk before either takes its place, so a run that fails before that leaves the
+    // old cache working. The manifest of another store goes first: if the run ends between the two renames, the
+    // new notes have no manifest and are ignored, instead of passing for that store's notes.
     write_file("$cache_file.tmp", lines)?
     write_file("$manifest_file.tmp", std.json.encode_pretty(manifest))?
+    let current: Option<Option<CacheInfo>> = try read_cache_info(dir, db)
+    if !(current is .Some(.Some(_))) && std.sys.Fs.exists(manifest_file)? { std.sys.Fs.remove(manifest_file)? }
     std.sys.Fs.rename("$cache_file.tmp", cache_file)?
     std.sys.Fs.rename("$manifest_file.tmp", manifest_file)?
     IndexReport { status: "ok", db: db.clone(), cache_file, notes: notes.len(), body_notes }
@@ -98,7 +107,7 @@ pub fn read_cache_info(dir: str, db: str) -> Option<CacheInfo> needs { std.sys.F
         e => fail Error.Command("failed to read cache $manifest_file: ${e.format()}. Rebuild with ng index.")
     }
     let .Some(source) = info.db else { return .None }
-    if is_same_file(source, db) { .Some(info) } else { .None }
+    if is_same_store(source, db) { .Some(info) } else { .None }
 }
 
 /// The cache in `dir`, or `.None` when there is no cache or it came from another store.
@@ -128,10 +137,12 @@ priv fn is_blank(line: [u8]) -> bool {
     true
 }
 
-/// Whether two paths name the same store, by spelling or after following links.
-priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
-    if a == b { return true }
-    let .Ok(left) = try std.sys.Fs.resolve(a) else { return false }
-    let .Ok(right) = try std.sys.Fs.resolve(b) else { return false }
+/// Whether a manifest that names the store `source` is about the one at `db`.
+priv fn is_same_store(source: str, db: str) -> bool needs { std.sys.Fs } {
+    // The Rust version kept relative paths as typed, and they do not say which folder they started from.
+    if !source.starts_with("/") { return false }
+    if source == db { return true }
+    let .Ok(left) = try std.sys.Fs.resolve(source) else { return false }
+    let .Ok(right) = try std.sys.Fs.resolve(db) else { return false }
     left == right
 }
