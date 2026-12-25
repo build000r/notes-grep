@@ -1,0 +1,34 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds the archive that install.sh downloads and attaches it to a draft release.
+# Nobody can install it until you publish the draft.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the Blood release that package.blood names
+        run: |
+          version=$(sed -nE 's/.*toolchain: "([^"]+)".*/\1/p' package.blood)
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" | sh -s -- --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test
+      - run: scripts/package.sh
+      - name: Check that the tag names the version in package.blood
+        run: test -f "dist/ng-${GITHUB_REF_NAME#v}-macos-arm64.tar.gz"
+      - run: python3 tests/install_test.py dist/ng-*-macos-arm64.tar.gz
+      - name: Draft the release
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/ng-*-macos-arm64.tar.gz dist/SHA256SUMS
+          --draft --verify-tag --generate-notes --title "ng ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}

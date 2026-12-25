@@ -1,19 +1,33 @@
-.PHONY: test install-local coverage crap
+.PHONY: check test build parity install-test install bench clean
 
-CRAP_ANALYZER ?= $(HOME)/repos/opensource/skills/crap/scripts/analyze_crap.py
-LLVM_COV ?= $(shell xcrun --find llvm-cov 2>/dev/null || which llvm-cov 2>/dev/null)
-LLVM_PROFDATA ?= $(shell xcrun --find llvm-profdata 2>/dev/null || which llvm-profdata 2>/dev/null)
-COVERAGE_LINKER ?= $(CURDIR)/scripts/coverage-linker
-CARGO_INSTALL_ROOT ?= $(HOME)/.local
+# Type-check and lint. The advice that lint prints is about the packages, not about ng.
+check:
+	blood pkg fetch
+	blood check
+	blood lint
+	shellcheck install.sh scripts/*.sh benchmarks/*.sh
 
-test:
-	cargo test
+test: check
+	blood test
 
-install-local:
-	cargo install --path . --root "$(CARGO_INSTALL_ROOT)" --force --locked
+build:
+	blood pkg fetch
+	blood build ng.main -o dist/ng
 
-coverage:
-	LLVM_COV="$(LLVM_COV)" LLVM_PROFDATA="$(LLVM_PROFDATA)" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$(COVERAGE_LINKER)" cargo llvm-cov --lcov --output-path lcov.info
+# Run some 2,400 command lines through this version and the Rust version it replaced. Needs cargo.
+parity: build
+	python3 tests/parity.py --rust "$$(benchmarks/build-rust-baseline.sh | tail -1)" --blood dist/ng
 
-crap: coverage
-	python3 "$(CRAP_ANALYZER)" . --languages rust --top 20
+install-test:
+	scripts/package.sh
+	python3 tests/install_test.py dist/ng-*-macos-arm64.tar.gz
+
+install:
+	./install.sh --source .
+
+bench: build
+	python3 benchmarks/bench.py runtime --rust "$$(benchmarks/build-rust-baseline.sh | tail -1)" --blood dist/ng
+	python3 benchmarks/bench.py builds
+
+clean:
+	rm -rf .blood dist

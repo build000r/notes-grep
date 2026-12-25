@@ -3,24 +3,30 @@ name: CI
 on:
   push:
     branches: [master]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
+# A new push stops the run it makes pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  rust:
-    name: Rust
-    runs-on: macos-latest
+  test:
+    name: Check, test, install, compare with Rust
+    runs-on: macos-15
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Test
-        run: cargo test --locked
-      - name: Publish dry-run
-        run: cargo publish --dry-run --locked
+      - uses: actions/checkout@v7
+      - name: Install the Blood release that package.blood names
+        run: |
+          version=$(sed -nE 's/.*toolchain: "([^"]+)".*/\1/p' package.blood)
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" | sh -s -- --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: brew install shellcheck
+      - run: make test
+      - run: make install-test
+      - run: make parity
