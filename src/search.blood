@@ -116,16 +116,15 @@ priv fn text_matches(text: str, matcher: Matcher) -> bool {
     }
 }
 
-/// Whether the note is in `folder` or below it. `folder` is a name, a path, or an account path.
+/// Whether the note is in `folder` or below it. `folder` is an account path or whole names out of one, so
+/// `iCloud/Work/Clients`, `Work/Clients` and `Clients` all cover `iCloud/Work/Clients/Acme`.
 priv fn in_folder(hit: Hit, folder: str) -> bool {
-    is_at_or_below(hit.folder, folder)
-        || is_at_or_below(hit.folder_path, folder)
-        || is_at_or_below(hit.account_path, folder)
+    has_names(hit.folder, folder) || has_names(hit.folder_path, folder) || has_names(hit.account_path, folder)
 }
 
-priv fn is_at_or_below(path: Option<str>, folder: str) -> bool {
+priv fn has_names(path: Option<str>, folder: str) -> bool {
     let .Some(p) = path else { return false }
-    p == folder || p.starts_with("$folder/")
+    "/$p/".contains("/$folder/")
 }
 
 /// `text` as a full timestamp. A bare date means its midnight.

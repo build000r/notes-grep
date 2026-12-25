@@ -98,14 +98,17 @@ test "an unknown folder is told apart from a folder without matches" {
     }
 }
 
-test "a folder covers the folders below it and nothing that only starts the same" {
-    let notes: Vec<Note> = [make_note(1, "", "", .None)]
+test "a folder covers the folders below it, with or without its path, and nothing that only looks similar" {
+    let note = make_note(1, "", "", .None)
+    note.hit.folder_path = .Some("Work/Clients/Acme")
+    note.hit.account_path = .Some("iCloud/Work/Clients/Acme")
+    let notes: Vec<Note> = [move note]
     let args = plain_search("")
-    for folder in ["Acme", "Work", "Work/Acme", "iCloud", "iCloud/Work"] {
+    for folder in ["Acme", "Clients", "Clients/Acme", "Work", "Work/Clients", "iCloud", "iCloud/Work/Clients/Acme"] {
         args.folder = .Some(folder.clone())
         assert found_ids(args, notes)? == [1]
     }
-    for folder in ["Wor", "work", "Work/", "cme", ""] {
+    for folder in ["Wor", "work", "Work/", "cme", "lients/Acme", "Work/Acme", "/Work", "/", ""] {
         args.folder = .Some(folder.clone())
         assert found_ids(args, notes)?.is_empty()
     }
