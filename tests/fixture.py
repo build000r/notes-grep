@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Synthetic Apple Notes databases for the parity suite, the installer test and the benchmarks.
+"""Synthetic Apple Notes databases for the tests, the benchmarks and the examples in the docs.
 
     python3 tests/fixture.py OUT.sqlite                    1,000 notes, 3 accounts
     python3 tests/fixture.py --notes 200 --seed 7 OUT.sqlite
+    python3 tests/fixture.py --demo OUT.sqlite             the few readable notes the README shows
 
 Every row is invented. Nothing here opens, copies or looks for a real Notes store, and the
 same arguments always produce the same rows.
@@ -87,6 +88,19 @@ north harbor bridge station museum garden river trail summit market
 latency throughput rollback snapshot index query parser encoder buffer kernel""".split()
 EXTRAS = ["résumé reviewed", "naïve estimate", "☕ first", "東京 station lockers", "Größe prüfen",
           "price: 40 €", "½ cup", "contact@example.com", "https://example.com/plan", "— see above"]
+
+# The demo store's folders, and its notes from newest to oldest: the folder, then the lines of the note.
+DEMO_FOLDERS = "Notes|Work|Work/Clients|Work/Clients/Acme|Personal|Personal/Travel|Personal/Recipes|Finance|Finance/Receipts|Archive"
+DEMO_NOTES = [
+    ("Work/Clients/Acme", "Acme kickoff|Goals for the first month|Invoices go to billing@acme.example, net 30|Next call on Thursday"),
+    ("Finance/Receipts", "Kettle refund|Stopped heating after three weeks|Order 4417, refund promised by Friday"),
+    ("Personal/Travel", "Flight to Lisbon|TP 1363, seat 14A|Hotel: ask for a late checkout|Invoice for the hotel is due on arrival"),
+    ("Work/Clients/Acme", "Invoice 2041|1,200 EUR, sent on 3 March|Paid on 28 March"),
+    ("Personal/Recipes", "Focaccia|500 g flour, 400 ml water, 10 g salt|Rest overnight in the fridge"),
+    ("Notes", "Garden|Move the tomatoes to the sunny side|Order more basil"),
+    ("Finance/Receipts", "Train tickets|Invoice 7730 for the March trips"),
+    ("Archive", "Old Wi-Fi setup|Router is in the hall cupboard"),
+]
 
 
 def varint(n):
@@ -198,6 +212,27 @@ def bench(path, notes=1000, seed=1):
     con.close()
 
 
+def demo(path):
+    """A handful of readable notes, for the examples in the docs."""
+    con = connect(path)
+    con.executescript(SCHEMA)
+    insert(con, "Z_METADATA", Z_VERSION=1, Z_UUID=UUID)
+    add_account(con, 1, "iCloud", "_synthetic_1")
+    add_account(con, 2, "On My Mac", "_synthetic_2")
+    ids = {}
+    for pk, full in enumerate(DEMO_FOLDERS.split("|"), 3):
+        parent, _, title = full.rpartition("/")
+        add_folder(con, pk, title, ids.get(parent), 1)
+        ids[full] = pk
+    add_folder(con, 20, "Notes", None, 2)
+    for n, (folder, text) in enumerate(DEMO_NOTES):
+        lines = text.split("|")
+        add_note(con, 101 + n, lines[0], lines[1], ids[folder], 800_000_000 - 90_000 * n, body_blob("\n".join(lines)))
+    con.commit()
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+
+
 def contract(path, **options):
     """Two notes and four folders: the store the Rust integration tests were written against."""
     con = connect(path, **options)
@@ -221,11 +256,16 @@ def main():
     parser.add_argument("out")
     parser.add_argument("--notes", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--demo", action="store_true", help="a few readable notes instead")
     args = parser.parse_args()
     if os.path.exists(args.out):
         parser.error(f"{args.out} already exists")
-    bench(args.out, args.notes, args.seed)
-    print(f"wrote {args.out}: {args.notes} notes, seed {args.seed}, {os.path.getsize(args.out)} bytes")
+    if args.demo:
+        demo(args.out)
+        print(f"wrote {args.out}: {len(DEMO_NOTES)} notes")
+    else:
+        bench(args.out, args.notes, args.seed)
+        print(f"wrote {args.out}: {args.notes} notes, seed {args.seed}, {os.path.getsize(args.out)} bytes")
 
 
 if __name__ == "__main__":

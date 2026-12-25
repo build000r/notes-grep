@@ -413,10 +413,12 @@ def different_on_purpose():
         yield Case("edge", "note", "mv", "100", target, "--json", why=why, blood=(1, b""))
         yield Case("edge", "folder", "mv", target, "Personal/x", why=why, blood=(1, b""))
         yield Case("edge", "folder", "mv", "Empty", f"{target}/x", why=why, blood=(1, b""))
+    # The Rust version says "not found" here. Both print nothing on standard output and exit with 1.
+    yield Case("bench", "folder", "mv", "Work/Clients/Acme", "Archive/Acme", stderr="nonempty",
+               why="a target parent that several accounts have is called ambiguous")
     for cached in (False, True):
         yield Case("edge", "search", "οδοσ", "--count", cache=cached, why="both Greek sigmas match each other",
                    blood=(0, b"2\n" if cached else b"1\n"))
-
 
     # Spellings that only the Blood version knows. Each has to do what the longer one does.
     for args, like in [

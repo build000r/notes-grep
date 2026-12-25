@@ -44,7 +44,7 @@ test "ng stats and ng doctor count what is in the store" {
         let doctor = ng_line("doctor")?
         assert doctor.out == "status: ok\ndb: /notes/store.sqlite\nnotes: 3\nfolders: 4\ncache: none\nnext: ng index\n"
         let indexed = ng_after(["index"], "doctor")?
-        assert indexed.out.ends_with("cache: 3 notes, indexed 1970-01-01 00:00:00\nnext: ng search \"query\"\n")
+        assert indexed.out.ends_with("cache: 3 notes, indexed 1970-01-01 00:00:00 UTC\nnext: ng search \"query\"\n")
     }
 }
 

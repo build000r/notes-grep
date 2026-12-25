@@ -159,6 +159,14 @@ priv fn resolve_under(folders: Vec<Folder>, source: Folder, parent: str, name: s
         let Folder { parent_id, account_id, .. } = source.clone()
         return Target { parent_id, account_id, name: name.clone(), path: name.clone() }
     }
+    // `resolve_folder` also fails if several folders have this path. Only one in the same account can be meant.
+    let example: Option<str> = .None
+    for f in folders {
+        if f.path == parent && (example.is_none() || f.account_id == source.account_id) { example = .Some(f.account_path.clone()) }
+    }
+    if example is .Some(path) {
+        fail .Command("folder path is ambiguous: '$parent'. Use an account-prefixed path such as '$path/$name'.")
+    }
     fail .Command("target parent folder path not found: '$parent'. See ng folder list.")
 }
 

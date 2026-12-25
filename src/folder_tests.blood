@@ -90,6 +90,10 @@ test "a target is a new name, a folder path or an account path" {
     let top = resolve_target(folders, acme, "Account 1/Acme")?
     assert top.parent_id.is_none() && top.account_id == .Some(1)
     assert (try resolve_target(folders, acme, "Nowhere/Acme")) == .Err(.Command("target parent folder path not found: 'Nowhere'. See ng folder list."))
+    let ambiguous = "folder path is ambiguous: 'Work'. Use an account-prefixed path such as 'Account 1/Work/Acme'."
+    assert (try resolve_target(folders, acme, "Work/Acme")) == .Err(.Command(ambiguous))
+    let other = resolve_folder(folders, "Account 2/Work")?
+    assert (try resolve_target(folders, other, "Work/Old")) == .Err(.Command("folder path is ambiguous: 'Work'. Use an account-prefixed path such as 'Account 2/Work/Old'."))
     assert (try resolve_target(folders, acme, "account:3")) == .Err(.Command("target folder name cannot be an account placeholder"))
 }
 
