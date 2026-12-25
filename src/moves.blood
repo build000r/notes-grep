@@ -136,19 +136,7 @@ pub struct NotePlan {
 /// Checks that the folder at `source` can become `target`, and counts what goes with it.
 pub fn plan_folder_move(source: str, target: str) -> FolderPlan needs { sql.Db } fails { Error } {
     let folders = read_folders()?
-    let from = resolve_folder(folders, source)?
-    let to = resolve_target(folders, from, target)?
-    if from.account_id != to.account_id {
-        fail .Command("cross-account folder moves are not supported: '${from.account_path}' -> '${to.path}'")
-    }
-    if from.account_id.is_none() {
-        fail .Command("folder account is unknown; refusing to move '${from.account_path}' without a proven same-account boundary")
-    }
-    if is_within(folders, to.parent_id, from.id) {
-        fail .Command("cannot move '${from.account_path}' into itself or one of its descendants")
-    }
-    if sibling_exists(folders, from.id, to) { fail .Command("target sibling already exists: '${to.path}'") }
-
+    let (from, to) = check_folder_move(folders, source, target)?
     let moving = descendants(folders, from.id)
     let below = moving.len()
     moving.push(from.id)

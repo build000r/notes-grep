@@ -44,45 +44,6 @@ test "note moves stay in one account" {
     }
 }
 
-test "a folder move is planned exactly when it makes no cycle and no duplicate" (seed: u64) {
-    let random = std.tape.fresh(seed)
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        sql.exec_script("$STORE_SQL DELETE FROM ZICCLOUDSYNCINGOBJECT WHERE ZTITLE2 IS NOT NULL;")?
-        // Parents come before their children here, so the folders start as proper trees.
-        let rows: Vec<FolderRow> = []
-        for n in 1..6 {
-            let id = n.to_i64()
-            let parent = random.int_span(0, id - 1)
-            rows.push(folder_row(id + 1_000, "f$id", if parent == 0 { .None } else { .Some(parent + 1_000) }, 1))
-        }
-        for row in rows {
-            let parent = nullable(row.parent_id)
-            let _ = sql.exec(
-                "INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK, ZTITLE2, ZPARENT, ZACCOUNT8) VALUES (?1, ?2, ?3, 1)",
-                [sql.int(row.id), sql.text(row.name), parent],
-            )?
-        }
-        let folders = read_folders()?
-        for source in folders {
-            for parent in folders {
-                for name in ["f1", "f2", "new"] {
-                    let clash = [r.id for r in rows if r.id != source.id && r.parent_id == .Some(parent.id) && r.name == name]
-                    let allowed = clash.is_empty() && !reaches(rows, .Some(parent.id), source.id)
-                    match try plan_folder_move(source.account_path, "${parent.account_path}/$name") {
-                        .Ok(plan) => {
-                            assert allowed
-                            assert plan.folder_id == source.id && plan.target.parent_id == .Some(parent.id)
-                        }
-                        .Err(_) => {
-                            assert !allowed
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Plans moving `iCloud/Finance` to `Personal/Money`, lets `script` change the store as Notes might, and applies
 /// the plan. Returns the folder's name, parent and version, and any error.
 priv fn move_folder_after(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SystemSqlite } fails { Error, std.sys.IoError, bsqlite.Error } {

@@ -134,3 +134,25 @@ test "siblings clash whatever their case, but only in one place" {
     assert !sibling_exists(folders, archive.id, resolve_target(folders, archive, "archive")?)
     assert !sibling_exists(folders, archive.id, resolve_target(folders, archive, "Account 1/Work/Archive")?)
 }
+
+test "a folder move is allowed exactly when it makes no cycle and no duplicate" (seed: u64, mut random: std.Tape) {
+    let rows = random_rows(mut random)
+    let folders = build_folders(rows)
+    for source in folders {
+        for parent in folders {
+            for name in ["f1", "f2", "new"] {
+                let clash = [r.id for r in rows if r.id != source.id && r.parent_id == .Some(parent.id) && r.name == name]
+                let allowed = clash.is_empty() && !reaches(rows, .Some(parent.id), source.id)
+                match try check_folder_move(folders, source.account_path, "${parent.account_path}/$name") {
+                    .Ok((from, to)) => {
+                        assert allowed
+                        assert from.id == source.id && to.parent_id == .Some(parent.id) && to.name == name
+                    }
+                    .Err(_) => {
+                        assert !allowed
+                    }
+                }
+            }
+        }
+    }
+}
