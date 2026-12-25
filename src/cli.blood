@@ -1,0 +1,213 @@
+/// The command line. `--help` is built from the doc comments and attributes here.
+namespace ng
+
+const VERSION: str = "ng 0.2.0"
+
+@derive(cli.Command, Eq, Show)
+@cli.Command(
+    name: "ng",
+    about: "Search Apple Notes, and move notes and folders safely",
+    after_help: "Examples:
+  ng index                                 build the full-text cache
+  ng search \"flight booking\" --json        print matches as JSON
+  ng search invoice --folder Work --count  count matches in a folder
+  ng folder mv Receipts Archive/Receipts   show the plan; add --apply to do it
+
+Exit codes:
+  0  success
+  1  nothing matched, or the request was refused
+  2  the Notes database is missing or unreadable, or the command line is wrong
+  3  the file is not a Notes database that ng knows
+  4  Notes could not open the note",
+)
+pub struct Cli {
+    pub command: Command
+    @cli.Command(value_name: "PATH", last_wins: true, help: "Notes database to use [env: NG_NOTES_DB]")
+    pub db: Option<str>
+    @cli.Command(value_name: "DIR", last_wins: true, help: "Where the full-text cache lives")
+    pub cache_dir: Option<str>
+    @cli.Command(help: "Print JSON")
+    pub json: bool
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum Command {
+    /// Show the database status and what to run next.
+    @cli.Command(root: true)
+    Home,
+    /// Check that the Notes database can be read.
+    Doctor,
+    /// Count notes, folders and accounts.
+    Stats,
+    /// Build the full-text cache that search reads.
+    Index,
+    /// Find notes by title, snippet and body.
+    @cli.Command(alias: "grep find")
+    Search(SearchArgs),
+    /// List, rename or move folders.
+    @cli.Command(alias: "folders")
+    Folder(FolderCommand),
+    /// Move a note to another folder.
+    @cli.Command(alias: "notes")
+    Note(NoteCommand),
+    /// Open a note in Notes.app.
+    Open(OpenArgs),
+}
+
+@derive(cli.Command, Eq, Show)
+pub struct SearchArgs {
+    @cli.Command(positional: true, help: "Text to find, ignoring case")
+    pub query: str
+    @cli.Command(short: "f", value_name: "FOLDER", help: "Only notes in FOLDER and the folders below it")
+    pub folder: Option<str>
+    @cli.Command(short: "n", default: "20", value_name: "N", help: "Most matches to print, up to 10000")
+    pub limit: u64
+    @cli.Command(short: "e", help: "Treat QUERY as a regular expression")
+    pub regex: bool
+    @cli.Command(short: "c", help: "Print only how many notes match")
+    pub count: bool
+    @cli.Command(short: "l", help: "Print one note ID per line")
+    pub id_only: bool
+    @cli.Command(short: "q", help: "Print nothing; exit 0 if any note matches")
+    pub quiet: bool
+    @cli.Command(value_name: "DATE", help: "Only notes changed on or after DATE (YYYY-MM-DD, UTC)")
+    pub after: Option<str>
+    @cli.Command(value_name: "DATE", help: "Only notes changed before DATE (YYYY-MM-DD, UTC)")
+    pub before: Option<str>
+    @cli.Command(short: "s", value_name: "KEY", help: "Sort by date (newest first) or title")
+    pub sort: Option<SortKey>
+    @cli.Command(help: "Leave out the snippet line")
+    pub no_snippet: bool
+    @cli.Command(short: "v", help: "Print the notes that do not match")
+    pub invert_match: bool
+    @cli.Command(short: "i", help: "Allowed out of grep habit; search always ignores case")
+    pub ignore_case: bool
+}
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum SortKey { Date, Title }
+
+@derive(cli.Command, Eq, Show)
+pub enum FolderCommand {
+    /// Print every folder path.
+    @cli.Command(alias: "ls")
+    List,
+    /// Rename a folder or move it inside its account.
+    @cli.Command(alias: "move rename")
+    Mv(FolderMoveArgs),
+}
+
+@derive(cli.Command, Eq, Show)
+pub struct FolderMoveArgs {
+    @cli.Command(positional: true, help: "Folder path, with its account in front if the path is not unique")
+    pub source: str
+    @cli.Command(positional: true, help: "New full path; a single name renames the folder where it is")
+    pub target: str
+    @cli.Command(help: "Write the change instead of printing the plan")
+    pub apply: bool
+    @cli.Command(conflicts: "apply", help: "Only print the plan, which is the default")
+    pub dry_run: bool
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum NoteCommand {
+    /// Move a note to an existing folder in the same account.
+    @cli.Command(alias: "move")
+    Mv(NoteMoveArgs),
+}
+
+@derive(cli.Command, Eq, Show)
+pub struct NoteMoveArgs {
+    @cli.Command(positional: true, help: "Note ID from ng search, such as x-coredata://.../ICNote/p42")
+    pub note_id: str
+    @cli.Command(positional: true, help: "Folder path from ng folder list")
+    pub folder: str
+    @cli.Command(help: "Write the change instead of printing the plan")
+    pub apply: bool
+    @cli.Command(conflicts: "apply", help: "Only print the plan, which is the default")
+    pub dry_run: bool
+}
+
+@derive(cli.Command, Eq, Show)
+pub struct OpenArgs {
+    @cli.Command(positional: true, help: "Note ID from ng search")
+    pub note_id: str
+}
+
+/// Reads the command line, then `NG_NOTES_DB` if there was no `--db`.
+pub fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Env } fails { cli.Usage } {
+    let words = split_short_equals(args)
+    let parsed = parse(words) catch { usage => fail explain(move usage, words) }
+    if parsed.db.is_none() { parsed.db = std.sys.Env.var("NG_NOTES_DB") }
+    if parsed.db is .Some(path) && path.is_empty() {
+        fail cli.refuse("error: the path given with --db or NG_NOTES_DB is empty\n\nFor more information, try '--help'.")
+    }
+    parsed
+}
+
+priv fn parse(args: Vec<str>) -> Cli fails { cli.Usage } { cli.parse_versioned<Cli>("ng", VERSION, args)? }
+
+/// Turns `-f=Work` into `-fWork`. The parser would look for a folder called `=Work` and find nothing.
+priv fn split_short_equals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let literal = false
+    for word in args {
+        if word == "--" { literal = true }
+        let b: [u8] = word
+        if !literal && b.len() > 3 && b[0] == '-' && b[1] != '-' && b[2] == '=' {
+            out.push("${word[0..2]}${word[3..word.len()]}")
+        } else {
+            out.push(word.clone())
+        }
+    }
+    out
+}
+
+/// Improves the refusal of a word the parser has no place for. `ng help search` and `ng folder help` turn into the
+/// help they ask for, and a wrong guess gets pointed at a command line that does the job.
+priv fn explain(move usage: cli.Usage, args: Vec<str>) -> cli.Usage {
+    let spec = cli.describe<Cli>("ng")
+    let (group, word) = match usage.kind {
+        .Error(.UnknownSubcommand { cmd, name, .. }) => (spec.command_name(cmd).to_owned(), name.clone()),
+        .Error(.MissingSubcommand { cmd }) => (spec.command_name(cmd).to_owned(), ""),
+        // `ng` alone runs `Home`, a command without a name, and the parser takes any word it does not know for an
+        // argument to that.
+        .Error(.UnexpectedArgument { cmd, token }) => (spec.command_name(cmd).to_owned(), token.clone()),
+        _ => return usage,
+    }
+    if word == "help" && group != "search" {
+        let topic = [a.clone() for a in args if a != "help"]
+        topic.push("--help")
+        return match move (try parse(topic)) {
+            .Ok(_) => usage,
+            .Err(help) => move help,
+        }
+    }
+    let (problem, tip) = match group {
+        "search" => ("unexpected argument '$word'", "put quotes around a query of more than one word"),
+        "folder" | "note" if word.is_empty() => ("'ng $group' needs a command after it", suggest(group, word)),
+        "" | "ng" | "folder" | "note" => ("unrecognized command '$word'", suggest(group, word)),
+        _ => return usage,
+    }
+    cli.refuse("error: $problem\n\n  tip: $tip\n\n${usage.usage}\n\nFor more information, try '--help'.")
+}
+
+/// What to run instead of `word`, which is not a command of `group`.
+priv fn suggest(group: str, word: str) -> str {
+    let names: Vec<str> = match group {
+        "folder" => ["list", "mv"],
+        "note" => ["mv"],
+        _ => ["doctor", "stats", "index", "search", "folder", "note", "open"],
+    }
+    for name in names {
+        if std.text.damerau_levenshtein(word, name, 2).is_some() && name.len() > 2 { return "a similar command exists: '$name'" }
+    }
+    match (group, word) {
+        ("folder", _) => "use 'ng folder list' or 'ng folder mv SOURCE TARGET'",
+        ("note", _) => "use 'ng note mv NOTE_ID FOLDER'",
+        (_, "ls" | "list" | "tree") => "use 'ng folder list'",
+        (_, "mv" | "move" | "rename") => "use 'ng folder mv SOURCE TARGET' or 'ng note mv NOTE_ID FOLDER'",
+        (_, "show" | "view" | "get" | "cat" | "read") => "use 'ng search QUERY --json' for the matching line, or 'ng open NOTE_ID' for the whole note",
+        _ => "the commands are ${std.text.join(names, ", ")}",
+    }
+}

@@ -1,0 +1,106 @@
+namespace ng
+
+/// Parses `line`, split at spaces, with `NG_NOTES_DB` set to `db` unless that is empty.
+priv fn parse_line(line: str, db: str) -> Cli fails { cli.Usage } {
+    let env = std.sys.EnvMap.empty()
+    if !db.is_empty() { env = std.sys.EnvMap.from([("NG_NOTES_DB", db.clone())]) ?? std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move env) } { parse_args([word.clone() for word in line.split(" ")])? }
+}
+
+/// The message of a refused or help-only command line.
+priv fn refusal(line: str) -> str {
+    match try parse_line(line, "") {
+        .Ok(_) => "accepted",
+        .Err(usage) => usage.message.clone(),
+    }
+}
+
+test "options work before and after the command" {
+    let expected = parse_line("--json --db /a search walrus --count", "")?
+    assert expected.json && expected.db == .Some("/a")
+    for line in ["search walrus --json --db /a -c", "search --count --json walrus --db=/a", "--db /b search walrus -c --json --db /a"] {
+        assert parse_line(line, "")? == expected
+    }
+}
+
+test "a short option takes its value with or without a space or an equals sign" {
+    let expected = parse_line("search walrus --limit 5 --folder Work", "")?
+    for line in ["search walrus -n 5 -f Work", "search walrus -n5 -fWork", "search walrus -n=5 -f=Work", "search walrus --limit=5 --folder=Work"] {
+        assert parse_line(line, "")? == expected
+    }
+    let .Search(args) = parse_line("search -- -n=5", "")?.command else {
+        assert false
+        return
+    }
+    assert args.query == "-n=5"
+}
+
+test "every alias runs the command it stands for" {
+    let same = [
+        ("folders list", "folder list"),
+        ("folder move a b", "folder mv a b"),
+        ("folder rename a b --apply", "folder mv a b --apply"),
+        ("notes move 1 b", "note mv 1 b"),
+        ("folder ls", "folder list"),
+        ("grep a -f b", "search a -f b"),
+        ("find a", "search a"),
+    ]
+    for (alias, line) in same {
+        assert parse_line(alias, "")? == parse_line(line, "")?
+    }
+}
+
+test "--db wins over NG_NOTES_DB, and an empty path is refused" {
+    assert parse_line("stats", "/env")?.db == .Some("/env")
+    assert parse_line("stats --db /flag", "/env")?.db == .Some("/flag")
+    assert parse_line("stats", "")?.db.is_none()
+    assert refusal("stats --db=").starts_with("error: the path given with --db or NG_NOTES_DB is empty")
+}
+
+test "help works as an option and as a word" {
+    for topic in ["search", "folder", "folder mv", "note mv", "index"] {
+        let page = refusal("$topic --help")
+        assert page.contains("Usage: ng $topic")
+        assert refusal("help $topic") == page
+    }
+    assert refusal("folder help") == refusal("folder --help")
+    assert refusal("doctor help") == refusal("doctor --help")
+    assert refusal("help") == refusal("--help")
+}
+
+test "a wrong command is answered with one that works" {
+    let tips = [
+        ("serach walrus", "a similar command exists: 'search'"),
+        ("folder lst", "a similar command exists: 'list'"),
+        ("folder", "use 'ng folder list' or 'ng folder mv SOURCE TARGET'"),
+        ("folder tree", "use 'ng folder list' or 'ng folder mv SOURCE TARGET'"),
+        ("note edit", "use 'ng note mv NOTE_ID FOLDER'"),
+        ("ls", "use 'ng folder list'"),
+        ("mv 1 Work", "use 'ng folder mv SOURCE TARGET' or 'ng note mv NOTE_ID FOLDER'"),
+        ("search garden walk", "put quotes around a query of more than one word"),
+        ("search garden help", "put quotes around a query of more than one word"),
+        ("frobnicate", "the commands are doctor, stats, index, search, folder, note, open"),
+    ]
+    for (line, tip) in tips {
+        assert refusal(line).contains("\n  tip: $tip\n")
+    }
+}
+
+test "--dry-run is accepted, but not together with --apply" {
+    let .Folder(.Mv(args)) = parse_line("folder mv a b --dry-run", "")?.command else {
+        assert false
+        return
+    }
+    assert args.dry_run && !args.apply
+    assert refusal("note mv 1 b --apply --dry-run").contains("cannot be used with")
+}
+
+test "values that make no sense are refused with exit code 2" {
+    for line in ["search", "search a b", "search a --limit -1", "search a -n many", "search a --sort size", "folder", "folder mv a", "stats --count"] {
+        let .Err(usage) = try parse_line(line, "") else {
+            assert line == "should have been refused"
+            continue
+        }
+        assert usage.code == 2 && usage.message.starts_with("error: ")
+    }
+}

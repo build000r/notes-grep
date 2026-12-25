@@ -1,0 +1,257 @@
+/// One function per command. Each builds all of its output and then prints it once.
+namespace ng
+
+/// The longest title and snippet that a line of search results shows, in characters.
+const TITLE_CHARS: u64 = 72
+const SNIPPET_CHARS: u64 = 96
+
+@derive(std.Json)
+priv struct HomeReport {
+    tool: str
+    status: str
+    db: str
+    commands: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DoctorReport {
+    status: str
+    db: str
+    notes: i64
+    folders: i64
+    cache_dir: str
+    cached_notes: Option<u64>
+    indexed_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct OpenReport {
+    status: str
+    note_id: str
+}
+
+pub fn run(args: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, SystemSqlite } fails { Error, std.sys.IoError } {
+    let db = args.db ?? default_db_path()
+    match args.command {
+        .Home => home(db, args.json)?,
+        .Doctor => doctor(db, args.cache_dir ?? default_cache_dir()?, args.json)?,
+        .Stats => stats(db, args.json)?,
+        .Index => index(db, args.cache_dir ?? default_cache_dir()?, args.json)?,
+        .Search(search_args) => search(search_args, db, args.cache_dir ?? default_cache_dir()?, args.json)?,
+        .Folder(.List) => list_folders(db, args.json)?,
+        .Folder(.Mv(move_args)) => move_folder(move_args, db, args.json)?,
+        .Note(.Mv(move_args)) => move_note(move_args, db, args.json)?,
+        .Open(open_args) => open_note(open_args.note_id, args.json)?,
+    }
+}
+
+priv fn default_db_path() -> str needs { std.sys.Env } {
+    "${home_dir() ?? "~"}/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+priv fn print_json<T: std.Json>(report: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print(std.json.encode_pretty(report))?
+}
+
+priv fn home(db: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let report = HomeReport {
+        tool: "ng",
+        status: store_status(db),
+        db: db.clone(),
+        commands: [
+            "ng doctor",
+            "ng stats",
+            "ng search \"query\"",
+            "ng index",
+            "ng folder list",
+            "ng note mv NOTE_ID FOLDER",
+        ],
+    }
+    if json { return print_json(report)? }
+    print("ng: ${report.status}\ndb: $db\nnext: ${std.text.join(report.commands, " | ")}")?
+}
+
+priv fn store_status(db: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = stats_of(db)?
+        "ready"
+    } catch {
+        Error.DatabaseMissing(_) => "missing-notes-db",
+        Error.DatabaseOpen { .. } => "needs-full-disk-access",
+        Error.Schema(_) => "unrecognized-notes-schema",
+        Error.NoDataDir | Error.OpenFailed | Error.NoMatch | Error.Command(_) => "needs-attention",
+    }
+}
+
+priv fn stats_of(db: str) -> Stats needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    provide { Db.Reader(db) } { read_stats()? }
+}
+
+priv fn doctor(db: str, cache_dir: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let Stats { notes, folders, .. } = stats_of(db)?
+    let unreadable = false
+    let info = read_cache_info(cache_dir, db) catch {
+        // `ng index` replaces a broken cache, so that is what to say here instead of failing.
+        Error.Command(_) | std.sys.IoError { .. } => {
+            unreadable = true
+            .None
+        }
+        e => fail e
+    }
+    let cached_notes: Option<u64> = if info is .Some(i) { i.notes } else { .None }
+    let indexed_at: Option<str> = if info is .Some(i) { format_time(i.indexed_at_unix) } else { .None }
+    let cache = if info.is_some() {
+        let when = if indexed_at is .Some(time) { "$time UTC" } else { "at an unknown time" }
+        "${cached_notes ?? 0} notes, indexed $when"
+    } else if unreadable {
+        "unreadable"
+    } else {
+        "none"
+    }
+    let next = if info.is_some() { "ng search \"query\"" } else { "ng index" }
+    if json {
+        return print_json(DoctorReport {
+            status: "ok",
+            db: db.clone(),
+            notes,
+            folders,
+            cache_dir: cache_dir.clone(),
+            cached_notes,
+            indexed_at,
+        })?
+    }
+    print("status: ok\ndb: $db\nnotes: $notes\nfolders: $folders\ncache: $cache\nnext: $next")?
+}
+
+/// Seconds since 1970 as `YYYY-MM-DD HH:MM:SS` in UTC, the form that `modified` has.
+priv fn format_time(unix: Option<i64>) -> Option<str> {
+    let .Some(seconds) = unix else { return .None }
+    let .Ok(ns) = try seconds.checked_mul(1_000_000_000) else { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns }).replace("T", " ").replace("Z", ""))
+}
+
+priv fn stats(db: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let found = stats_of(db)?
+    if json { return print_json(found)? }
+    print("notes: ${found.notes}\nfolders: ${found.folders}\naccounts: ${found.accounts}")?
+}
+
+priv fn index(db: str, cache_dir: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let notes = provide { Db.Reader(db) } { read_notes(true)? }
+    let report = write_cache(cache_dir, db, notes)?
+    if json { return print_json(report)? }
+    print("index: ok\nnotes: ${report.notes}\nbody-notes: ${report.body_notes}\ncache: ${report.cache_file}\nscope: title+snippet+body cache")?
+}
+
+priv fn search(args: SearchArgs, db: str, cache_dir: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let wanted = Search.from_args(args)?
+    let cache = read_cache(cache_dir, db)?
+    let indexed_at: Option<i64> = if cache is .Some(c) { c.info.indexed_at_unix } else { .None }
+    let is_cached = cache.is_some()
+    let notes = match move cache {
+        .Some(c) => c.notes,
+        .None => provide { Db.Reader(db) } { read_notes(false)? },
+    }
+    let Found { at, more } = wanted.run(notes)
+    if !args.quiet {
+        if args.count {
+            print("${at.len()}")?
+        } else if args.id_only {
+            if !at.is_empty() { print(std.text.join([notes[i].hit.id.clone() for i in at], "\n"))? }
+        } else {
+            let hits = [wanted.show(notes[i]) for i in at]
+            if json { print_json(hits)? } else { print(show_hits(hits, args))? }
+        }
+        if more { hint("more notes match; raise --limit to see them, or use --count") }
+        if !wanted.knows_folder(notes) { hint("no notes are in folder '${sanitize(args.folder ?? "")}'; see ng folder list") }
+        if is_cached { hint_if_old(indexed_at) } else { hint("only titles and snippets were searched; run ng index to include the text of notes") }
+    }
+    if at.is_empty() && !more { fail Error.NoMatch }
+}
+
+/// Says something about the results that they do not show. Standard output stays exactly the results.
+priv fn hint(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ng: hint: $text") }
+
+/// The cache does not follow changes in Notes, so mention its age from the second day on.
+priv fn hint_if_old(indexed_at: Option<i64>) needs { std.sys.Clock, std.sys.Stdio } {
+    let .Some(then) = indexed_at else { return }
+    let days = (std.sys.Clock.wall().ns / 1_000_000_000 - then) / 86_400
+    if days > 0 { hint("the cache is $days ${if days == 1 { "day" } else { "days" }} old; run ng index to refresh it") }
+}
+
+priv fn show_hits(hits: Vec<Hit>, args: SearchArgs) -> str {
+    let out = "hits: ${hits.len()}"
+    for hit in hits {
+        let folder = hit.account_path.clone() ?? hit.folder_path.clone() ?? hit.folder.clone() ?? "-"
+        out.push("\n${sanitize(hit.id)}  ${sanitize(folder)}  ${sanitize(truncate(hit.title, TITLE_CHARS))}")
+        let snippet = sanitize(truncate(hit.snippet ?? "", SNIPPET_CHARS))
+        if !args.no_snippet && !snippet.is_empty() { out.push("\n  $snippet") }
+    }
+    if hits.is_empty() { out.push("\nnext: try ng index, ng search \"${args.query}\" --json, or ng doctor") }
+    out
+}
+
+priv fn list_folders(db: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let folders = provide { Db.Reader(db) } { read_folders()? }
+    if json { return print_json(folders)? }
+    let out = "folders: ${folders.len()}"
+    for folder in folders {
+        out.push("\n${sanitize(folder.account_path)}")
+    }
+    print(out)?
+}
+
+priv fn move_folder(args: FolderMoveArgs, db: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemSqlite } fails { Error, std.sys.IoError } {
+    let plan = provide { Db.Reader(db) } {
+        let plan = plan_folder_move(args.source, args.target)?
+        if args.apply && plan.report.changed { require_columns("folder", ["Z_OPT", "ZPARENTMODIFICATIONDATE"])? }
+        plan
+    }
+    let report = plan.report.clone()
+    if args.apply {
+        if report.changed { provide { Writer.System(db) } { apply_folder_move(plan)? } }
+        report.status = "ok"
+        report.applied = true
+    }
+    if json { return print_json(report)? }
+    let out = "folder-move: ${report.status}"
+    out.push("\nsource: ${sanitize(report.source)}\ntarget: ${sanitize(report.target)}")
+    out.push("\nchanged: ${report.changed}\ndescendant-folders: ${report.descendant_folders}\nnotes: ${report.notes}")
+    if !args.apply { out.push("\nnext: rerun with --apply to write this folder move") }
+    print(out)?
+}
+
+priv fn move_note(args: NoteMoveArgs, db: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemSqlite } fails { Error, std.sys.IoError } {
+    let plan = provide { Db.Reader(db) } {
+        let plan = plan_note_move(args.note_id, args.folder)?
+        if args.apply && plan.report.changed { require_columns("note", ["Z_OPT", "ZFOLDERMODIFICATIONDATE"])? }
+        plan
+    }
+    let report = plan.report.clone()
+    if args.apply {
+        if report.changed { provide { Writer.System(db) } { apply_note_move(plan)? } }
+        report.status = "ok"
+        report.applied = true
+    }
+    if json { return print_json(report)? }
+    let out = "note-move: ${report.status}\nnote-id: ${sanitize(report.note_id)}"
+    out.push("\ntitle: ${sanitize(truncate(report.note_title, SNIPPET_CHARS))}")
+    out.push("\nsource-folder: ${sanitize(report.source_folder_path)}\ntarget-folder: ${sanitize(report.target_folder_path)}")
+    out.push("\nchanged: ${report.changed}\napplied: ${report.applied}")
+    if !args.apply { out.push("\nnext: rerun with --apply to write this note move, then rebuild caches with ng index") }
+    print(out)?
+}
+
+priv fn open_note(text: str, json: bool) needs { std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let note_id = trim_space(text).to_owned()
+    if parse_note_id(note_id).is_none() { fail Error.Command("note ID must be an x-coredata://.../ICNote/p... ID") }
+    let command = std.sys.command("open")
+    command.args = [note_id.clone()]
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    if !(std.sys.Process.run_status(command)?.status is .Code(0)) { fail Error.OpenFailed }
+    if json { return print_json(OpenReport { status: "ok", note_id })? }
+    print("open: ok")?
+}

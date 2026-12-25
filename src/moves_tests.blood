@@ -1,0 +1,173 @@
+namespace ng
+
+test "a folder move plan says what goes along" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let plan = plan_folder_move("iCloud/Finance", "Personal/Money")?
+        assert plan.source.id == 10 && plan.target.parent_id == .Some(12)
+        assert plan.report == FolderReport {
+            status: "dry-run",
+            applied: false,
+            changed: true,
+            source: "iCloud/Finance",
+            target: "iCloud/Personal/Money",
+            descendant_folders: 1,
+            notes: 1,
+        }
+        assert !plan_folder_move("Personal", "Personal")?.report.changed
+    }
+}
+
+test "folder moves that would do damage are refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let refused = [
+            ("iCloud/Finance", "iCloud/Finance/Receipts/Finance", "cannot move 'iCloud/Finance' into itself or one of its descendants"),
+            ("Personal", "FINANCE", "target sibling already exists: 'iCloud/FINANCE'"),
+            ("Personal", "Work Mail/Personal", "cross-account folder moves are not supported: 'iCloud/Personal' -> 'Work Mail/Personal'"),
+            ("Old", "New", "folder path not found: 'Old'. See ng folder list."),
+        ]
+        for (source, target, message) in refused {
+            assert (try plan_folder_move(source, target)) == .Err(.Command(message.clone()))
+        }
+    }
+}
+
+test "Recently Deleted, Smart Folders and what is in them are left alone" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        sql.exec_script("ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZFOLDERTYPE INTEGER;
+            INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK, ZTITLE2, ZPARENT, ZACCOUNT8, ZFOLDERTYPE) VALUES
+                (14, 'Bin', NULL, 1, 1), (15, 'Past', 14, 1, 0), (16, 'Unpaid', NULL, 1, 3), (17, 'Plain', NULL, 1, 0);")?
+        for target in ["Bin", "Bin/Past", "Unpaid"] {
+            let message = "cannot move note 'x-coredata://TEST-UUID/ICNote/p100' to 'iCloud/$target': $LEFT_ALONE"
+            assert (try plan_note_move("100", target)) == .Err(.Command(message))
+        }
+        for (source, target) in [("Bin", "Personal/Bin"), ("Bin/Past", "Personal/Past"), ("Unpaid", "Paid"), ("Personal", "Bin/Personal"), ("Personal", "Unpaid/Personal")] {
+            let .Err(.Command(message)) = try plan_folder_move(source, target) else {
+                assert false
+                return
+            }
+            assert message.ends_with(LEFT_ALONE)
+        }
+        assert plan_note_move("100", "Plain")?.report.changed
+        assert plan_folder_move("Personal", "Plain/Personal")?.report.changed
+    }
+}
+
+test "note moves stay in one account" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(store_sql())?
+        let plan = plan_note_move("100", "Personal")?
+        assert plan.source_folder_id == 11 && plan.target_folder.id == 12 && plan.report.changed
+        assert !plan_note_move("101", "Personal")?.report.changed
+        let across = "cross-account note moves are not supported: 'iCloud/Finance/Receipts' -> 'Work Mail/Finance'"
+        assert (try plan_note_move("100", "Work Mail/Finance")) == .Err(.Command(across))
+    }
+}
+
+/// Plans moving `iCloud/Finance` to `Personal/Money`, lets `script` change the store as Notes might, and applies
+/// the plan. Returns the folder's name, parent and version, and any error.
+priv fn move_folder_after(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SystemSqlite } fails { Error, std.sys.IoError, bsqlite.Error } {
+    let dir = std.r#test.TempDir.with_prefix("ng-moves")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.sqlite")?
+    make_core_data_store(path, store_sql())?
+    let plan = provide { Db.Reader(path) } { plan_folder_move("iCloud/Finance", "Personal/Money")? }
+    run_system_script(path, SQLITE_OPEN_READWRITE, script)?
+    let error = provide { Writer.System(path) } { error_text(try apply_folder_move(plan)) }
+    let row = "SELECT ZTITLE2 || ' in ' || COALESCE(ZPARENT, 'top') || ' v' || Z_OPT FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK = 10"
+    "${read_text(path, row)?}$error"
+}
+
+/// The same for moving note 100 from `Finance/Receipts` to `Personal`.
+priv fn move_note_after(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SystemSqlite } fails { Error, std.sys.IoError, bsqlite.Error } {
+    let dir = std.r#test.TempDir.with_prefix("ng-moves")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("store.sqlite")?
+    make_core_data_store(path, store_sql())?
+    let plan = provide { Db.Reader(path) } { plan_note_move("100", "Personal")? }
+    run_system_script(path, SQLITE_OPEN_READWRITE, script)?
+    let error = provide { Writer.System(path) } { error_text(try apply_note_move(plan)) }
+    let row = "SELECT 'in ' || ZFOLDER || ' v' || Z_OPT FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK = 100"
+    "${read_text(path, row)?}$error"
+}
+
+priv fn error_text(result: std.Result<(), Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => ", ${e.message()}",
+    }
+}
+
+const FOLDER_REFUSED: str = "folder move could not be applied because the source or target changed; expected 1 row, updated 0"
+const NOTE_REFUSED: str = "note move could not be applied because the source or target changed; expected 1 row, updated 0"
+
+test "a folder move lands if nothing changed in the meantime" {
+    provide { std.sys.Host, SystemSqlite } {
+        assert move_folder_after("")? == "Money in 12 v2"
+        assert move_folder_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZSNIPPET = 'edited' WHERE Z_PK = 100")? == "Money in 12 v2"
+    }
+}
+
+test "a folder move is dropped when Notes changed something it relies on" {
+    provide { std.sys.Host, SystemSqlite } {
+        let changes = [
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 10", // the folder was deleted
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 12", // the new parent was deleted
+            "SET ZACCOUNT8 = 2 WHERE Z_PK = 10", // the folder changed accounts
+            "SET ZACCOUNT8 = 2 WHERE Z_PK = 12", // the new parent changed accounts
+            "SET ZPARENT = 10 WHERE Z_PK = 12", // the new parent moved into the folder
+            "SET ZPARENT = 11 WHERE Z_PK = 12", // or into a folder below it
+            "SET ZTITLE2 = 'MONEY', ZPARENT = 12 WHERE Z_PK = 11", // another folder took the name
+        ]
+        for change in changes {
+            assert move_folder_after("UPDATE ZICCLOUDSYNCINGOBJECT $change")? == "Finance in top v1, $FOLDER_REFUSED"
+        }
+        // The folder itself was renamed or moved, which has to stay as it is.
+        assert move_folder_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE2 = 'Taxes' WHERE Z_PK = 10")? == "Taxes in top v1, $FOLDER_REFUSED"
+        assert move_folder_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZPARENT = 12 WHERE Z_PK = 10")? == "Finance in 12 v1, $FOLDER_REFUSED"
+    }
+}
+
+test "a folder with unusual line breaks in its name can be moved, and moved into" {
+    provide { std.sys.Host, SystemSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("ng-moves")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.sqlite")?
+        let odd = "'A' || char(133) || 'B' || char(8232) || 'C' || char(8233) || 'D'"
+        make_core_data_store(path, "${store_sql()} UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE2 = $odd WHERE Z_PK = 10;")?
+        let note = provide { Db.Reader(path) } { plan_note_move("101", "A\nB\nC\nD")? }
+        let folder = provide { Db.Reader(path) } { plan_folder_move("A\nB\nC\nD", "Personal/Plain")? }
+        provide { Writer.System(path) } {
+            apply_note_move(note)?
+            apply_folder_move(folder)?
+        }
+        assert read_text(path, "SELECT 'in ' || ZFOLDER FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK = 101")? == "in 10"
+        assert read_text(path, "SELECT ZTITLE2 || ' in ' || ZPARENT FROM ZICCLOUDSYNCINGOBJECT WHERE Z_PK = 10")? == "Plain in 12"
+    }
+}
+
+test "a note move lands if nothing changed in the meantime" {
+    provide { std.sys.Host, SystemSqlite } {
+        assert move_note_after("")? == "in 12 v2"
+        assert move_note_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZTITLE1 = 'edited' WHERE Z_PK = 100")? == "in 12 v2"
+    }
+}
+
+test "a note move is dropped when Notes changed something it relies on" {
+    provide { std.sys.Host, SystemSqlite } {
+        let changes = [
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 100", // the note was deleted
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 11", // its folder was deleted
+            "SET ZMARKEDFORDELETION = 1 WHERE Z_PK = 12", // the target was deleted
+            "SET ZTITLE2 = 'Renamed' WHERE Z_PK = 12", // the target was renamed
+            "SET ZPARENT = 10 WHERE Z_PK = 12", // the target was moved
+            "SET ZACCOUNT8 = 2 WHERE Z_PK = 12", // the target changed accounts
+        ]
+        for change in changes {
+            assert move_note_after("UPDATE ZICCLOUDSYNCINGOBJECT $change")? == "in 11 v1, $NOTE_REFUSED"
+        }
+        assert move_note_after("UPDATE ZICCLOUDSYNCINGOBJECT SET ZFOLDER = 10 WHERE Z_PK = 100")? == "in 10 v1, $NOTE_REFUSED"
+    }
+}

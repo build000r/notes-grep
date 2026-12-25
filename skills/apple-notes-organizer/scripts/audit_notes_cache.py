@@ -63,7 +63,7 @@ def load_notes(path: Path) -> list[dict[str, Any]]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        raise SystemExit(f"cache not found: {path}\\nRun `ng index` first.")
+        raise SystemExit(f"cache not found: {path}\nRun `ng index` first.")
 
     notes: list[dict[str, Any]] = []
     for line_no, line in enumerate(lines, 1):
@@ -78,15 +78,15 @@ def load_notes(path: Path) -> list[dict[str, Any]]:
 
 
 def folder_path(note: dict[str, Any]) -> str:
-    value = note.get("folder_path") or note.get("folder") or "(unfiled)"
+    """The full path with the account in front, which tells apart folders with the same name."""
+    value = note.get("account_path") or note.get("folder_path") or note.get("folder") or "(unfiled)"
     value = str(value).strip()
     return value or "(unfiled)"
 
 
-def root_folder(path: str) -> str:
-    if path.startswith("("):
-        return path
-    return path.split("/", 1)[0]
+def root_folder(note: dict[str, Any]) -> str:
+    depth = 2 if note.get("account_path") else 1
+    return "/".join(folder_path(note).split("/")[:depth])
 
 
 def parse_modified(value: Any) -> dt.datetime | None:
@@ -125,7 +125,7 @@ def top_rows(counter: collections.Counter[str], limit: int) -> list[dict[str, An
 
 def build_summary(notes: list[dict[str, Any]], cache: Path, top: int) -> dict[str, Any]:
     folders = collections.Counter(folder_path(note) for note in notes)
-    roots = collections.Counter(root_folder(path) for path in folders.elements())
+    roots = collections.Counter(root_folder(note) for note in notes)
     leaf_folders = collections.Counter(folders)
     tags: collections.Counter[str] = collections.Counter()
     tokens: collections.Counter[str] = collections.Counter()

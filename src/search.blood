@@ -1,0 +1,171 @@
+/// Picks the notes a search asks for. The same rules apply to cached notes, which have bodies, and to notes read
+/// straight from the store, which do not.
+namespace ng
+
+const MAX_RESULTS: u64 = 10_000
+
+/// What a note's title, snippet or body has to contain.
+pub enum Matcher {
+    /// Text already put through `fold_case`. Empty text is in every note.
+    Folded(str),
+    Pattern(regex.Matcher),
+}
+
+pub struct Search {
+    pub matcher: Matcher
+    pub folder: Option<str>
+    /// Inclusive start and exclusive end, as `YYYY-MM-DD HH:MM:SS` in UTC.
+    pub after: Option<str>
+    pub before: Option<str>
+    pub sort: Option<SortKey>
+    pub invert: bool
+    /// The most hits to return. `.None` returns them all.
+    pub limit: Option<u64>
+}
+
+pub struct Found {
+    /// Where the hits are in the notes that were searched, in the order to print them.
+    pub at: Vec<u64>
+    /// Whether further notes match than the limit let through.
+    pub more: bool
+}
+
+/// Checks the arguments that can be wrong before any file is opened.
+pub fn Search.from_args(args: SearchArgs) -> Search fails { Error } {
+    Search {
+        matcher: if args.regex { .Pattern(compile_pattern(args.query)?) } else { .Folded(fold_case(args.query)) },
+        folder: args.folder.clone(),
+        after: if args.after is .Some(date) { .Some(parse_date(date)?) } else { .None },
+        before: if args.before is .Some(date) { .Some(parse_date(date)?) } else { .None },
+        sort: args.sort,
+        invert: args.invert_match,
+        // `--quiet` only asks whether there is a match, and `Found.more` answers that.
+        limit: if args.quiet { .Some(0) } else if args.count { .None } else { .Some(std.num.clamp(args.limit, 1, MAX_RESULTS)) },
+    }
+}
+
+priv fn compile_pattern(pattern: str) -> regex.Matcher fails { Error } {
+    regex.Matcher.compile("(?i)$pattern", regex.CompileOptions { unicode: true, budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail .Command("invalid regex '$pattern': $why")
+    }
+}
+
+/// Finds the notes that `search` wants, in `notes` order unless it asks for a sort.
+pub fn Search.run(search: Search, notes: Vec<Note>) -> Found {
+    // One hit past the limit shows that there are more. Sorting has to see every hit before the limit applies.
+    let limit = search.limit ?? notes.len()
+    let enough = if search.sort.is_some() { notes.len() } else { limit + 1 }
+    let at: Vec<u64> = []
+    for i in 0..notes.len() {
+        if at.len() >= enough { break }
+        if search.wants(notes[i]) { at.push(i) }
+    }
+    match search.sort {
+        .Some(.Date) => at.sort_by { a, b => std.text.cmp(notes[b].hit.modified ?? "", notes[a].hit.modified ?? "") },
+        .Some(.Title) => at.sort_by { a, b => std.text.cmp(notes[a].hit.title, notes[b].hit.title) },
+        .None => (),
+    }
+    let more = at.len() > limit
+    at.truncate(limit)
+    Found { at, more }
+}
+
+/// What to print for a note that was found. If only its body has a match, the snippet is the body line that does.
+pub fn Search.show(search: Search, note: Note) -> Hit {
+    let hit = note.hit.clone()
+    if search.invert || text_matches(hit.snippet ?? "", search.matcher) { return hit }
+    let .Some(body) = note.body else { return hit }
+    for line in body.split("\n") {
+        if !text_matches(line, search.matcher) { continue }
+        let shown = trim_space(line)
+        if !shown.is_empty() { hit.snippet = .Some(shown.to_owned()) }
+        break
+    }
+    hit
+}
+
+/// Whether any note is in the folder that `search` asks for, whatever its text.
+pub fn Search.knows_folder(search: Search, notes: Vec<Note>) -> bool {
+    let .Some(folder) = search.folder else { return true }
+    for note in notes {
+        if in_folder(note.hit, folder) { return true }
+    }
+    false
+}
+
+priv fn Search.wants(search: Search, note: Note) -> bool {
+    if search.folder is .Some(folder) && !in_folder(note.hit, folder) { return false }
+    if search.after.is_some() || search.before.is_some() {
+        let .Some(modified) = note.hit.modified else { return false }
+        if search.after is .Some(start) && modified < start { return false }
+        if search.before is .Some(end) && modified >= end { return false }
+    }
+    matches(note, search.matcher) != search.invert
+}
+
+priv fn matches(note: Note, matcher: Matcher) -> bool {
+    if text_matches(note.hit.title, matcher) { return true }
+    if note.hit.snippet is .Some(snippet) && text_matches(snippet, matcher) { return true }
+    if note.body is .Some(body) { text_matches(body, matcher) } else { false }
+}
+
+priv fn text_matches(text: str, matcher: Matcher) -> bool {
+    match matcher {
+        .Folded(query) => contains_folded(text, query),
+        .Pattern(pattern) => regex.is_match(pattern, text),
+    }
+}
+
+/// Whether the note is in `folder` or below it. `folder` is an account path or whole names out of one, so
+/// `iCloud/Work/Clients`, `Work/Clients` and `Clients` all cover `iCloud/Work/Clients/Acme`.
+priv fn in_folder(hit: Hit, folder: str) -> bool {
+    has_names(hit.folder, folder) || has_names(hit.folder_path, folder) || has_names(hit.account_path, folder)
+}
+
+priv fn has_names(path: Option<str>, folder: str) -> bool {
+    let .Some(p) = path else { return false }
+    "/$p/".contains("/$folder/")
+}
+
+/// `text` as a full timestamp. A bare date means its midnight.
+priv fn parse_date(text: str) -> str fails { Error } {
+    let date = trim_space(text)
+    if is_date(date) { return "$date 00:00:00" }
+    if date.len() == 19 && date.is_ascii() && is_date(date[0..10]) && is_time(date[10..19]) { return date.to_owned() }
+    fail .Command("invalid date: '$date'. Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS.")
+}
+
+/// Whether `text` is a real calendar date written `YYYY-MM-DD`.
+priv fn is_date(text: str) -> bool {
+    if !has_shape(text, "0000-00-00") { return false }
+    let day = digits(text[8..10])
+    day >= 1 && day <= days_in_month(digits(text[0..4]), digits(text[5..7]))
+}
+
+/// Whether `text` is a time of day written ` HH:MM:SS`, with the space.
+priv fn is_time(text: str) -> bool {
+    has_shape(text, " 00:00:00") && digits(text[1..3]) <= 23 && digits(text[4..6]) <= 59 && digits(text[7..9]) <= 59
+}
+
+/// Whether `text` matches `shape`, where `0` stands for any digit.
+priv fn has_shape(text: str, shape: str) -> bool {
+    if text.len() != shape.len() { return false }
+    let t: [u8] = text
+    let s: [u8] = shape
+    for i in 0..t.len() {
+        let fits = if s[i] == '0' { t[i] >= '0' && t[i] <= '9' } else { t[i] == s[i] }
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn digits(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if year % 4 == 0 && year % 100 != 0 || year % 400 == 0 { 29 } else { 28 },
+        _ => 0,
+    }
+}

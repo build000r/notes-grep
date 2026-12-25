@@ -1,25 +1,22 @@
-/target
+# Builds
+.blood/
+dist/
+benchmarks/rust-baseline/
+# Left over in checkouts from the Rust version
+/target/
 lcov.info
-.DS_Store
-.claude/skills/
-.codex/skills/
-.ntm/
 
-# Python artifacts for repo-local skill helpers
+.DS_Store
 __pycache__/
 *.pyc
 
-# Packaged skill artifacts
-*.skill
-dist/
-
-# beads local database
-.beads/*.db
-.beads/*.db-shm
-.beads/*.db-wal
-
-# Local agent/tooling state — not part of the public crate
+# Settings, skills and state that coding agents keep per person: .agents/skills/, .claude/skills/, ...
+.agents/
+.claude/
+.codex/
 .mcp.json
+.ntm/
 
-# bv (beads viewer) local config and caches
+# The maintainer's issue tracker. Only its settings are shared.
+.beads/issues.jsonl
 .bv/

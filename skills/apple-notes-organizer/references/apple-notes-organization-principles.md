@@ -10,7 +10,8 @@ should work together.
   folders in the sidebar.
   Source: https://support.apple.com/en-asia/guide/notes/apd558a85438/mac
 - Apple does not allow subfolders under the built-in "All [account]" or "Notes"
-  folders, and notes cannot be moved to "All [account]".
+  folders, and notes cannot be moved to "All [account]". `ng` does not check
+  the first rule, so never plan a move into "Notes".
   Source: https://support.apple.com/en-asia/guide/notes/apd558a85438/mac
 - Tags are one-word labels that can include hyphens, numbers, and underscores.
   They work across folders and appear in the Tags browser.
@@ -133,8 +134,7 @@ Rules:
   it probably belongs in title/body text instead.
 - Do not recommend tags for locked notes unless the plan explicitly says they
   must be unlocked or skipped.
-- Because `ng` does not edit note bodies, tag application is a manual Notes UI
-  or future tooling step, not an `ng` command.
+- `ng` does not edit notes, so the user adds tags in Notes.
 
 ## Smart Folder Recipes
 
@@ -163,7 +163,5 @@ A good Apple Notes organization plan is:
   per note.
 - **Stable:** top-level categories do not churn weekly.
 - **Auditable:** every move has evidence and a dry-run command.
-- **Reversible enough:** before-state inventory exists, changes are small
-  batches, and high-risk notes are skipped.
-- **Personal but portable:** it reflects the actual corpus without hardcoding
-  one person's private taxonomy into the reusable skill.
+- **Reversible:** there is a list of what was where before, changes come in small
+  batches, and risky notes are skipped.

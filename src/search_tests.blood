@@ -1,0 +1,203 @@
+namespace ng
+
+priv fn make_note(db_id: i64, title: str, snippet: str, move body: Option<str>) -> Note {
+    Note {
+        hit: Hit {
+            id: "x-coredata://TEST/ICNote/p$db_id",
+            db_id,
+            title: title.clone(),
+            folder: .Some("Acme"),
+            folder_path: .Some("Work/Acme"),
+            account_path: .Some("iCloud/Work/Acme"),
+            snippet: .Some(snippet.clone()),
+            modified: .None,
+        },
+        body,
+    }
+}
+
+priv fn dated_note(db_id: i64, modified: str) -> Note {
+    let note = make_note(db_id, "note $db_id", "", .None)
+    note.hit.modified = .Some(modified.clone())
+    note
+}
+
+/// The arguments of `ng search QUERY` with no options.
+priv fn plain_search(query: str) -> SearchArgs {
+    SearchArgs {
+        query: query.clone(),
+        folder: .None,
+        limit: 20,
+        regex: false,
+        count: false,
+        id_only: false,
+        quiet: false,
+        after: .None,
+        before: .None,
+        sort: .None,
+        no_snippet: false,
+        invert_match: false,
+        ignore_case: false,
+    }
+}
+
+priv fn found_ids(args: SearchArgs, notes: Vec<Note>) -> Vec<i64> fails { Error } {
+    [notes[i].hit.db_id for i in Search.from_args(args)?.run(notes).at]
+}
+
+priv fn random_notes(mut random: std.Tape) -> Vec<Note> {
+    let notes: Vec<Note> = []
+    for id in 1..random.int_span(1, 12) + 1 {
+        let body: Option<str> = if random.bool() { .Some(random_text(mut random, 20)) } else { .None }
+        let note = make_note(id, random_text(mut random, 6), random_text(mut random, 6), body)
+        if random.bool() { note.hit.modified = .Some("2026-01-0${random.uint_span(1, 3)} 00:00:00") }
+        notes.push(note)
+    }
+    notes
+}
+
+test "a match can be in the title, the snippet or the body" {
+    let notes: Vec<Note> = [make_note(1, "Walrus", "", .None), make_note(2, "", "a walrus", .None), make_note(3, "", "", .Some("x\nWALRUS")), make_note(4, "seal", "", .None)]
+    assert found_ids(plain_search("walrus"), notes)? == [1, 2, 3]
+    let pattern = plain_search("^wal.us$")
+    pattern.regex = true
+    assert found_ids(pattern, notes)? == [1]
+}
+
+test "the snippet becomes the body line with the match" {
+    let note = make_note(1, "Trip", "stored", .Some("one\n  the walrus line \nthree"))
+    assert Search.from_args(plain_search("walrus"))?.show(note).snippet == .Some("the walrus line")
+    assert Search.from_args(plain_search("STORED"))?.show(note).snippet == .Some("stored")
+    let pattern = plain_search("th..e")
+    pattern.regex = true
+    assert Search.from_args(pattern)?.show(note).snippet == .Some("three")
+    // The body does not start with "three", so an inverted search finds this note. No line of it is a match to show.
+    pattern.query = "^three"
+    pattern.invert_match = true
+    assert Search.from_args(pattern)?.show(note).snippet == .Some("stored")
+}
+
+test "a search says when the limit left out matches" {
+    let notes: Vec<Note> = [make_note(1, "a", "", .None), make_note(2, "b", "", .None), make_note(3, "a", "", .None)]
+    let args = plain_search("a")
+    for (limit, more) in [(1u64, true), (2u64, false), (3u64, false)] {
+        args.limit = limit
+        assert Search.from_args(args)?.run(notes).more == more
+    }
+    args.quiet = true
+    let found = Search.from_args(args)?.run(notes)
+    assert found.more && found.at.is_empty()
+}
+
+test "an unknown folder is told apart from a folder without matches" {
+    let notes: Vec<Note> = [make_note(1, "", "", .None)]
+    let args = plain_search("absent")
+    for (folder, known) in [("Work", true), ("iCloud/Work", true), ("work", false)] {
+        args.folder = .Some(folder.clone())
+        assert Search.from_args(args)?.knows_folder(notes) == known
+    }
+}
+
+test "a folder covers the folders below it, with or without its path, and nothing that only looks similar" {
+    let note = make_note(1, "", "", .None)
+    note.hit.folder_path = .Some("Work/Clients/Acme")
+    note.hit.account_path = .Some("iCloud/Work/Clients/Acme")
+    let notes: Vec<Note> = [move note]
+    let args = plain_search("")
+    for folder in ["Acme", "Clients", "Clients/Acme", "Work", "Work/Clients", "iCloud", "iCloud/Work/Clients/Acme"] {
+        args.folder = .Some(folder.clone())
+        assert found_ids(args, notes)? == [1]
+    }
+    for folder in ["Wor", "work", "Work/", "cme", "lients/Acme", "Work/Acme", "/Work", "/", ""] {
+        args.folder = .Some(folder.clone())
+        assert found_ids(args, notes)?.is_empty()
+    }
+}
+
+test "dates include the start and exclude the end" {
+    let notes: Vec<Note> = [dated_note(1, "2025-12-31 23:59:59"), dated_note(2, "2026-01-01 00:00:00"), dated_note(3, "2026-01-02 00:00:00"), make_note(4, "", "", .None)]
+    let args = plain_search("")
+    args.after = .Some("2026-01-01")
+    args.before = .Some("2026-01-02")
+    assert found_ids(args, notes)? == [2]
+}
+
+test "impossible dates are refused" {
+    for date in ["2025-02-29", "2025-13-01", "2025-1-1", "yesterday", "", "2025-01-01T00:00:00", "2025-01-01 24:00:00"] {
+        let args = plain_search("x")
+        args.after = .Some(date.clone())
+        assert (try found_ids(args, [])) == .Err(.Command("invalid date: '$date'. Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS."))
+    }
+    for date in ["2024-02-29", "2000-02-29", " 2025-01-01 23:59:59 "] {
+        let args = plain_search("x")
+        args.before = .Some(date.clone())
+        assert found_ids(args, [])?.is_empty()
+    }
+}
+
+test "a bad pattern is refused with the reason" {
+    let args = plain_search("(")
+    args.regex = true
+    let .Err(.Command(message)) = try found_ids(args, []) else {
+        assert false
+        return
+    }
+    assert message.starts_with("invalid regex '(': ")
+}
+
+test "a search and its opposite split the notes between them" (seed: u64, mut random: std.Tape) {
+    for _ in 0..10 {
+        let notes = random_notes(mut random)
+        let args = plain_search(random_text(mut random, 2))
+        args.regex = false
+        let ids = found_ids(args, notes)?
+        args.invert_match = true
+        ids.append_cloned(found_ids(args, notes)?)
+        ids.sort()
+        assert ids == [note.hit.db_id for note in notes]
+    }
+}
+
+test "a limit takes the first hits of the full result" (seed: u64, mut random: std.Tape) {
+    for _ in 0..10 {
+        let notes = random_notes(mut random)
+        let sorts: Vec<Option<SortKey>> = [.None, .Some(.Date), .Some(.Title)]
+        for sort in sorts {
+            let args = plain_search(random_text(mut random, 1))
+            args.sort = sort
+            let all = found_ids(args, notes)?
+            args.limit = random.uint_span(1, 12)
+            let some = found_ids(args, notes)?
+            all.truncate(args.limit)
+            assert some == all
+        }
+    }
+}
+
+test "sorting changes the order and nothing else" (seed: u64, mut random: std.Tape) {
+    let notes = random_notes(mut random)
+    let args = plain_search("")
+    args.sort = .Some(.Title)
+    let hits = [notes[i].hit.clone() for i in Search.from_args(args)?.run(notes).at]
+    for i in 1..hits.len() {
+        assert !(std.text.cmp(hits[i - 1].title, hits[i].title) is .Greater)
+    }
+    args.sort = .Some(.Date)
+    let dated = [notes[i].hit.clone() for i in Search.from_args(args)?.run(notes).at]
+    for i in 1..dated.len() {
+        assert !(std.text.cmp(dated[i - 1].modified ?? "", dated[i].modified ?? "") is .Less)
+    }
+    assert hits.len() == notes.len() && dated.len() == notes.len()
+}
+
+test "any piece of a note finds it, in either case" (seed: u64, mut random: std.Tape) {
+    for _ in 0..20 {
+        let body = random_text(mut random, 30)
+        let from = body.floor_char_boundary(random.uint_span(0, body.len()))
+        let to = body.floor_char_boundary(random.uint_span(from, body.len()))
+        let piece = body[from..to].clone()
+        let notes: Vec<Note> = [make_note(1, "", "", .Some(body))]
+        assert found_ids(plain_search(piece), notes)? == [1]
+        assert found_ids(plain_search(fold_case(piece)), notes)? == [1]
+    }
+}

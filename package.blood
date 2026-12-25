@@ -1,0 +1,20 @@
+Package {
+    name: "ng"
+    version: "0.2.0"
+    // Blood is pre-alpha and breaks between releases, so the compiler is pinned.
+    toolchain: "0.0.22"
+    entry: "ng.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    // Only `--apply` reaches the system SQLite library; see src/writer.blood.
+    ffi: Ffi {
+        symbols: ["sqlite3_*"]
+        macos: Link { libs: ["sqlite3"] }
+    }
+}

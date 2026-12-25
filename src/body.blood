@@ -1,0 +1,166 @@
+/// Recovers note text from `ZICNOTEDATA.ZDATA`: a gzipped protobuf whose schema Apple does not publish.
+///
+/// The text has been at the same place in every layout people have worked out, so the decoder looks there first.
+/// If nothing is there, it treats every length-delimited field as both possible text and a possible nested
+/// message, and keeps the candidate that looks most like a note body.
+namespace ng
+
+/// The field numbers that lead to the text: the document, its note, the note's text.
+const TEXT_PATH: [u64; 3] = [2, 3, 2]
+
+/// Limits on what a hostile or corrupt blob can cost.
+const MAX_BODY_BYTES: u64 = 16_777_216
+const MAX_DEPTH: u64 = 8
+const MAX_CANDIDATES: u64 = 256
+
+/// The best text seen so far, and how many candidates it beat.
+priv struct Scan {
+    best: Option<str> = .None
+    score: u64 = 0
+    seen: u64 = 0
+}
+
+/// The text of the note stored in `blob`, or `.None` when the message holds nothing readable.
+/// Locked notes hold ciphertext, so they fail here.
+pub fn decode_body(blob: [u8]) -> Option<str> fails { std.compress.gzip.Error } {
+    let message: Vec<u8> = []
+    let _ = std.compress.gzip.decompress_into(blob, MAX_BODY_BYTES, mut message)?
+    if text_at(message, TEXT_PATH) is .Some(text) { return clean_text(text) }
+    let scan = Scan {}
+    let _ = scan_message(message, 0, mut scan)
+    let Scan { best, .. } = move scan
+    best
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+/// A field of a message: its number, and where its bytes are if it is the kind that holds text and messages.
+@derive(Copy)
+priv struct Field {
+    number: u64
+    bytes: Option<Span>
+}
+
+/// Reads the field at `at` and moves `at` past it. `.None` at the end, or where the message stops making sense.
+priv fn next_field(message: [u8], mut at: u64) -> Option<Field> {
+    let key = read_varint(message, mut at) ?? return .None
+    if key == 0 { return .None }
+    let bytes: Option<Span> = .None
+    match key & 7 {
+        0 => {
+            if read_varint(message, mut at).is_none() { return .None }
+        }
+        1 => at += 8,
+        2 => {
+            let len = read_varint(message, mut at) ?? return .None
+            if len > message.len() - at { return .None }
+            bytes = .Some(Span { start: at, end: at + len })
+            at += len
+        }
+        5 => at += 4,
+        _ => return .None,
+    }
+    if at > message.len() { .None } else { .Some(Field { number: key >> 3, bytes }) }
+}
+
+/// The text reached by following the field numbers in `path`, or `.None` when there is none.
+priv fn text_at(message: [u8], path: [u64]) -> Option<str> {
+    let at: u64 = 0
+    while next_field(message, mut at) is .Some(field) {
+        if field.number != path[0] { continue }
+        let .Some(span) = field.bytes else { continue }
+        let chunk = message[span.start..span.end]
+        if path.len() > 1 { return text_at(chunk, path[1..path.len()]) }
+        let .Ok(text) = try std.bytes.to_str(chunk) else { return .None }
+        return .Some(text)
+    }
+    .None
+}
+
+/// Offers the text in `message` to `scan`. Returns whether all of `message` parsed and some of it was text.
+///
+/// Such a message is an envelope. If it is short it can also pass for text, because its field numbers and lengths
+/// look like letters, so only its contents are offered.
+priv fn scan_message(message: [u8], depth: u64, mut scan: Scan) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let found = false
+    let at: u64 = 0
+    while next_field(message, mut at) is .Some(field) {
+        if scan.seen >= MAX_CANDIDATES { break }
+        let .Some(span) = field.bytes else { continue }
+        let chunk = message[span.start..span.end]
+        if scan_message(chunk, depth + 1, mut scan) {
+            found = true
+        } else if text_candidate(chunk) is .Some(text) {
+            offer(mut scan, text)
+            found = true
+        }
+    }
+    found && at == message.len()
+}
+
+/// Reads one varint at `at` and moves `at` past it. `.None` when it is cut off or longer than 10 bytes.
+priv fn read_varint(message: [u8], mut at: u64) -> Option<u64> {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < message.len() && shift < 64 {
+        let byte = message[at].to_u64()
+        at += 1
+        value |= (byte & 0x7F) << shift
+        if byte & 0x80 == 0 { return .Some(value) }
+        shift += 7
+    }
+    .None
+}
+
+/// Counts `text` and keeps it if it scores at least as well as the best so far.
+priv fn offer(mut scan: Scan, text: str) {
+    scan.seen += 1
+    let score = text_score(text)
+    if scan.best.is_none() || score >= scan.score {
+        scan.best = .Some(text.clone())
+        scan.score = score
+    }
+}
+
+/// Longer text wins, with a bonus for having lines and words.
+priv fn text_score(text: str) -> u64 {
+    let score = text.len()
+    if text.contains("\n") { score += 1_000 }
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { return score + 500 }
+    }
+    score
+}
+
+/// `chunk` as cleaned-up text, if it reads as text at all: valid UTF-8, three characters or more, at least one
+/// letter or digit, and 85% printable.
+priv fn text_candidate(chunk: [u8]) -> Option<str> {
+    let .Ok(text) = try std.bytes.to_str(chunk) else { return .None }
+    let total: u64 = 0
+    let printable: u64 = 0
+    let wordy = false
+    for c in text.chars() {
+        total += 1
+        if !is_control(c) || c == '\n' || c == '\r' || c == '\t' { printable += 1 }
+        wordy = wordy || std.text.is_alphanumeric(c)
+    }
+    if total < 3 || !wordy || printable * 100 / total < 85 { return .None }
+    clean_text(text)
+}
+
+/// `text` with uniform line breaks and without space at line ends or around the whole. `.None` when that leaves
+/// nothing.
+priv fn clean_text(text: str) -> Option<str> {
+    let out = ""
+    for line in normalize_line_breaks(text).split("\n") {
+        out.push(line[0..end_of_text(line, 0)])
+        out.push("\n")
+    }
+    let cleaned = trim_space(out)
+    if cleaned.is_empty() { .None } else { .Some(cleaned.to_owned()) }
+}
