@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 echo "$url" >>"$SERVED/log"
-[ ! -f "$SERVED/slow" ] || sleep 30
+[ ! -f "$SERVED/slow" ] || exec sleep 30  # one process, like curl: a child could miss the signal
 [ -f "$SERVED/latest" ] || { echo "curl: (6) Could not resolve host" >&2; exit 6; }
 if [ -n "$head" ]; then cat "$SERVED/latest"; exit 0; fi
 [ -f "$SERVED/${url##*/}" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
@@ -354,7 +354,7 @@ case "$*" in *build000r/notes-grep*) ;; *) exec /usr/bin/curl "$@" ;; esac
 
 
 def reset_signals():
-    """A CI runner can start its jobs with signals ignored. Every program started from here would then ignore them too."""
+    """A shell starts background jobs with SIGINT ignored, and nohup ignores SIGHUP. Every program started from here would, too."""
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(number) == signal.SIG_IGN:
             print(f"note: this process was started with {number.name} ignored")
