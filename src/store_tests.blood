@@ -43,6 +43,30 @@ test "a store from before nested folders still lists its notes" {
     }
 }
 
+test "a write-protected store is refused with the way around it" {
+    provide { std.sys.Host, SystemSqlite } {
+        let dir = std.r#test.TempDir.with_prefix("ng-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("store.sqlite")?
+        make_core_data_store(path, store_sql())?
+        let bytes = std.sys.Fs.read(path)?
+        let copy = dir.join("copy.sqlite")?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(copy), .CreateNew, 0o444)?
+        std.sys.Fs.write_all(file, bytes) catch {
+            e => {
+                std.sys.Fs.close_quiet(move file)
+                fail e
+            }
+        }
+        std.sys.Fs.close(move file)?
+        let .Err(.Command(message)) = try stats_of(copy) else {
+            assert false
+            return
+        }
+        assert message.starts_with("cannot read Notes database at $copy: it is write-protected. Copy it, ")
+    }
+}
+
 test "folders are listed by account path" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         sql.exec_script(store_sql())?

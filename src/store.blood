@@ -92,8 +92,21 @@ priv fn open_when_free(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn unreadable(path: str, e: bsqlite.Error) -> Error {
-    .Command("cannot read Notes database at $path: ${bsqlite.error_text(e)}")
+priv fn unreadable(path: str, e: bsqlite.Error) -> Error needs { std.sys.Fs } {
+    // `bsqlite` locks a store to read it, and that takes permission to write.
+    let why = if is_writable(path) {
+        bsqlite.error_text(e)
+    } else {
+        "it is write-protected. Copy it, and any -wal file next to it, to a folder of yours and pass --db"
+    }
+    .Command("cannot read Notes database at $path: $why")
+}
+
+/// Whether this process may write to the file at `path`. Opening it does not change it.
+priv fn is_writable(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = move (try std.sys.Fs.open(path, .ReadWrite)) else { return false }
+    std.sys.Fs.close_quiet(move file)
+    true
 }
 
 priv fn read_rows(mut db: bsqlite.Database, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
@@ -181,12 +194,12 @@ pub fn read_stats() -> Stats needs { sql.Db } fails { Error } {
 }
 
 @derive(sql.Row, Copy)
-priv struct CountRow {
+priv struct NumberRow {
     n: i64
 }
 
 priv fn count_live(condition: str) -> i64 needs { sql.Db } fails { Error } {
-    let rows = select<CountRow>(
+    let rows = select<NumberRow>(
         "SELECT COUNT(*) AS n FROM ZICCLOUDSYNCINGOBJECT WHERE ($condition) AND COALESCE(ZMARKEDFORDELETION, 0) != 1",
         [],
     )?
@@ -197,6 +210,13 @@ priv fn count_live(condition: str) -> i64 needs { sql.Db } fails { Error } {
 pub fn count_notes_in(folder_ids: Vec<i64>) -> i64 needs { sql.Db } fails { Error } {
     let ids = ["$id" for id in folder_ids]
     count_live("ZTITLE1 IS NOT NULL AND ZFOLDER IN (${std.text.join(ids, ", ")})")?
+}
+
+/// The folders Notes fills by itself. By `ZFOLDERTYPE`, Recently Deleted is 1 and a Smart Folder is 3.
+pub fn read_special_folders() -> Vec<i64> needs { sql.Db } fails { Error } {
+    if !read_columns()?.contains("ZFOLDERTYPE") { return [] }
+    let rows = select<NumberRow>("SELECT Z_PK AS n FROM ZICCLOUDSYNCINGOBJECT WHERE ZFOLDERTYPE IN (1, 3)", [])?
+    [row.n for row in rows]
 }
 
 @derive(sql.Row)
